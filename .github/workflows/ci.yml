@@ -2,7 +2,6 @@ name: CI
 
 on:
   push:
-    branches: [main]
   pull_request:
 
 permissions:
@@ -32,19 +31,37 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # 3.8, the oldest Python the README promises, comes from uv: setup-python no
+          # longer has it for current runners.
+          - { os: ubuntu-latest, python: "3.8", uv: true }
           - { os: ubuntu-latest, python: "3.10" }
           - { os: ubuntu-latest, python: "3.13" }
+          # macOS: its temp folder is a symlink (/var -> /private/var), and bash is 3.2.
           - { os: macos-latest, python: "3.9" }
           - { os: macos-latest, python: "3.13" }
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0  # the upgrade test installs upstream v0.4.2 from history first
       - uses: actions/setup-python@v6
+        if: ${{ !matrix.uv }}
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m unittest discover -s tests -p 'test_*.py'
+      - uses: astral-sh/setup-uv@v6
+        if: ${{ matrix.uv }}
+      - name: Pick the Python
+        shell: bash
+        run: |
+          if [ "${{ matrix.uv }}" = true ]; then
+            uv python install ${{ matrix.python }}
+            echo "PY=$(uv python find ${{ matrix.python }})" >> "$GITHUB_ENV"
+          else
+            echo "PY=python" >> "$GITHUB_ENV"
+          fi
+      - run: $PY -m unittest discover -s tests -p 'test_*.py'
       - name: The script starts and prints its usage
         run: |
-          python - <<'PY'
+          $PY - <<'PY'
           import subprocess
           import sys
           result = subprocess.run(
@@ -56,30 +73,67 @@ jobs:
           PY
 
   shells:
-    name: Startup lines parse (fish, bash, zsh)
-    runs-on: ubuntu-latest
+    name: Startup lines parse and run (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]  # macOS: its own zsh and bash 3.2
     steps:
       - uses: actions/checkout@v5
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq fish zsh
-      - name: Write and check each shell's lines
+      - name: Install fish and zsh
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq fish zsh
+      - name: Write each shell's lines, with an absolute path and with "$HOME/..."
         run: |
+          mkdir -p "$RUNNER_TEMP/home/.config/herdr-app/mods/agent-resume"
+          # A stand-in script that notes it ran, at the path the "$HOME/..." lines name.
+          printf 'import os, sys\nopen(os.path.join(os.environ["HOME"], "ran-" + os.environ["SH"]), "w").write(" ".join(sys.argv[1:]))\n' \
+            > "$RUNNER_TEMP/home/.config/herdr-app/mods/agent-resume/agent_resume.py"
           python3 - <<'PY'
-          import importlib.util
+          import importlib.util, os
+          from pathlib import Path
           spec = importlib.util.spec_from_file_location("installer", "scripts/install.py")
           installer = importlib.util.module_from_spec(spec)
           spec.loader.exec_module(installer)
+          tmp, home = os.environ["RUNNER_TEMP"], Path("/home/you")
+          script = home / ".config/herdr-app/mods/agent-resume/agent_resume.py"
           for shell in ("fish", "bash", "zsh"):
-              with open(f"/tmp/startup.{shell}", "w") as f:
-                  f.write(installer.snippet(shell, "/home/you/.config/herdr-app/mods/agent-resume/agent_resume.py"))
+              for form, base in (("abs", None), ("home", home)):
+                  with open(f"{tmp}/startup-{form}.{shell}", "w") as f:
+                      f.write(installer.snippet(shell, script, base))
           PY
-          fish -n /tmp/startup.fish
-          bash -n /tmp/startup.bash
-          zsh -n /tmp/startup.zsh
+      - name: Syntax
+        run: |
+          cd "$RUNNER_TEMP"
+          for form in abs home; do
+            bash -n startup-$form.bash
+            zsh -n startup-$form.zsh
+            if command -v fish >/dev/null; then fish -n startup-$form.fish; fi
+          done
       - name: Shells start cleanly with the lines and no Herdr terminal
         run: |
-          fish -i -c 'source /tmp/startup.fish; echo fish ok'
-          bash --rcfile /tmp/startup.bash -i -c 'echo bash ok'
-          zsh -f -i -c 'source /tmp/startup.zsh; echo zsh ok'
+          cd "$RUNNER_TEMP"
+          export HOME="$RUNNER_TEMP/home"
+          for form in abs home; do
+            bash --rcfile startup-$form.bash -i -c 'echo bash ok'
+            zsh -f -i -c "source ./startup-$form.zsh; echo zsh ok"
+            if command -v fish >/dev/null; then fish -i -c "source startup-$form.fish; echo fish ok"; fi
+          done
+      - name: In a Herdr terminal, the first prompt runs "$HOME/.../agent_resume.py here"
+        run: |
+          cd "$RUNNER_TEMP"
+          export HOME="$RUNNER_TEMP/home" HC_TERMINAL_ID=t1
+          echo exit | SH=bash bash --rcfile startup-home.bash -i
+          echo exit | SH=zsh zsh -f -i -c 'source ./startup-home.zsh; for f in $precmd_functions; do $f; done'
+          shells="bash zsh"
+          if command -v fish >/dev/null; then
+            SH=fish fish -i -c 'source startup-home.fish; emit fish_prompt'
+            shells="$shells fish"
+          fi
+          for s in $shells; do
+            test "$(cat "$HOME/ran-$s")" = here || { echo "::error::$s didn't run the script"; exit 1; }
+          done
 
   files:
     name: Mod files

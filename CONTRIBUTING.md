@@ -19,7 +19,7 @@ worked, helps a lot.
 
 ## Setting up
 
-You need Python 3.9 or newer (standard library only) and Node 22 or newer for
+You need Python 3.8 or newer (standard library only; keep to 3.8 syntax and APIs) and Node 22 or newer for
 the toast tests. No packages, no build step. To try a change in the app,
 install your checkout over the current one:
 
@@ -68,9 +68,12 @@ npm test                           # node toast tests + Python unit tests
 herdr-app check mods/agent-resume
 ```
 
-CI runs the tests on Node 22/24 and Python 3.10/3.13 on Linux, 3.9/3.13 on macOS,
-syntax-checks the fish, bash and zsh startup lines, and checks the JSON and
-file lists. It can't run Herdr or the agents, so say in the PR what you tried
+CI runs on every push and pull request: the tests on Node 22/24 and Python
+3.8/3.10/3.13 on Linux, 3.9/3.13 on macOS (including an upgrade from upstream
+v0.4.2, which needs the full git history); the fish, bash and zsh startup lines
+in both forms (absolute and `"$HOME/..."`), syntax-checked and run at a first
+prompt, on Linux and on macOS (zsh and bash 3.2; fish on Linux only); and the
+JSON, file lists and versions. It can't run Herdr or the agents, so say in the PR what you tried
 for real, on which OS, shell and versions.
 
 Some guidelines:
@@ -82,10 +85,14 @@ Some guidelines:
 - Nothing typed or run may come from unchecked input: session ids match
   `SESSION_RE`, folders match `TYPABLE_PATH_RE` before they're typed.
 - No network requests, and no changes to files outside the app home,
-  `~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.grok/hooks/agent-resume.json`,
+  `settings.json` in `~/.claude`, in each other Claude Code profile it finds
+  (`~/.claude*/`, not named like a copy) and in each `--claude-dir` folder,
+  `~/.codex/hooks.json`, `~/.grok/hooks/agent-resume.json`,
   `~/.gemini/config/hooks.json`, `~/.kiro/hooks/agent-resume.json`,
   `~/.pi/agent/extensions/herdr-agent-resume.js` and (with `--auto`) the
-  shell startup files, always backed up first.
+  shell startup files (`~/.bashrc`, `~/.zshrc` or `$ZDOTDIR/.zshrc`, fish's
+  `conf.d/agent-resume.fish`), always backed up first. A symlinked file is
+  written through its link.
 - Update `README.md` and `RECIPE.md` when users would notice the change.
 
 By contributing you agree your work is released under the [MIT License](LICENSE).

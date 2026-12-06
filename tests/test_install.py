@@ -137,7 +137,7 @@ class OtherAgentHookTests(unittest.TestCase):
             (home / ".grok").mkdir()
             (home / ".gemini" / "config").mkdir(parents=True)
             (home / ".kiro").mkdir()
-            found = {name: kind for name, _, _, kind, _ in installer.agent_configs(home)}
+            found = {name: kind for name, _, _, kind, _ in installer.agent_configs(home)[0]}
             self.assertEqual(found, {"grok": "group", "agy": "agy", "kiro": "kiro"})
 
 
@@ -200,7 +200,7 @@ def run_installer(home, app, *flags):
 
 
 def make_home(directory):
-    home = Path(directory)
+    home = Path(directory).resolve()  # the installer resolves it (macOS: /var -> /private/var)
     app = home / "app"
     app.mkdir()
     (app / "keys.json").write_text("{}")
@@ -297,11 +297,11 @@ class SymlinkTests(unittest.TestCase):
             real = installer.write_hook
             calls = []
 
-            def fail_second(path, config):
+            def fail_second(path, config, created=()):
                 calls.append(path)
                 if len(calls) == 2:
                     raise OSError("disk full")
-                real(path, config)
+                real(path, config, created)
             before = snapshot(home, skip=app)
             with mock.patch.object(installer, "write_hook", fail_second), mock.patch.dict(os.environ, {"ZDOTDIR": ""}):
                 with self.assertRaisesRegex(OSError, "disk full"):
@@ -321,21 +321,36 @@ class SymlinkTests(unittest.TestCase):
 
 
 class ClaudeProfileTests(unittest.TestCase):
-    def test_finds_profiles_claude_has_run_in(self):
+    def test_finds_profiles_but_not_copies(self):
         with tempfile.TemporaryDirectory() as directory:
-            home = Path(directory)
+            home = Path(directory).resolve()
             (home / ".claude").mkdir()
             (home / ".claude.json").write_text("{}")
             (home / ".claude-hz").mkdir()
-            (home / ".claude-hz/history.jsonl").write_text("")
-            (home / ".claude-work/projects").mkdir(parents=True)
+            (home / ".claude-hz/.claude.json").write_text("{}")
+            (home / ".claude-work").mkdir()
+            (home / ".claude-work/settings.json").write_text("{}")
+            (home / ".claude-hist/projects").mkdir(parents=True)  # no .claude.json or settings.json
+            (home / ".claude-hist/history.jsonl").write_text("")
             (home / ".claude-empty").mkdir()
             (home / ".claude-alias").symlink_to(home / ".claude")
             (home / ".claude/settings.json").write_text("{}")
+            copies = (".claude-backup", ".claude.bak", ".claude-OLD", ".claude-orig", ".claude copy",
+                      ".claude~", ".claude-2026-01-31", ".claude.20260131T1200")
+            for name in copies:
+                (home / name).mkdir()
+                (home / name / ".claude.json").write_text("{}")
             other = home / "elsewhere"
             other.mkdir()
-            names = [p.name for p in installer.claude_dirs(home, [str(other), str(home / ".claude-hz")])]
-            self.assertEqual(names, [".claude", ".claude-hz", ".claude-work", "elsewhere"])
+            dirs, skipped = installer.claude_dirs(home, [str(other), str(home / ".claude-hz"), str(home / ".claude.bak")])
+            # .claude-alias is ~/.claude again, so it is dropped.
+            self.assertEqual([(p.name, found) for p, found in dirs],
+                             [(".claude", False), (".claude-hz", False), (".claude-work", True),
+                              ("elsewhere", False), (".claude.bak", False)])
+            self.assertEqual(sorted(p.name for p in skipped), sorted(set(copies) - {".claude.bak"}))
+            dirs, skipped = installer.claude_dirs(home, [str(other)], discover=False)
+            self.assertEqual([p.name for p, _ in dirs], [".claude", "elsewhere"])
+            self.assertEqual(skipped, [])
             with self.assertRaisesRegex(ValueError, "not a folder"):
                 installer.claude_dirs(home, [str(home / "nope")])
 
@@ -367,7 +382,9 @@ class ClaudeProfileTests(unittest.TestCase):
             # --update and --uninstall remember the --claude-dir folder.
             run_installer(home, app, "--update")
             run_installer(home, app, "--uninstall")
-            for path in files:
+            # ~/.claude/settings.json didn't exist before: it goes again, rather than staying as {"hooks": {}}.
+            self.assertFalse(files[0].exists())
+            for path in files[1:]:
                 self.assertNotIn("hook claude", path.read_text())
             self.assertEqual(json.loads(files[2].read_text())["model"], "work")
 
@@ -377,6 +394,7 @@ class ClaudeProfileTests(unittest.TestCase):
             (home / ".claude").mkdir()
             (home / ".claude/settings.json").write_text('{"a": 1}')
             (home / ".claude-hz/projects").mkdir(parents=True)
+            (home / ".claude-hz/.claude.json").write_text("{}")
             before = snapshot(home, skip=app)
             with mock.patch.object(installer, "apply_shell", side_effect=OSError("boom")):
                 with self.assertRaises(OSError):
@@ -464,7 +482,7 @@ class HomeRelativeTests(unittest.TestCase):
             old_block = installer.snippet("bash", script)
             self.assertIn(f"'{script}'", old_block)
             (home / ".bashrc").write_text("export A=1\n\n" + old_block)
-            [(path, text)] = installer.shell_changes(home, script, "refresh")
+            [(path, text)] = installer.shell_changes(home, script, "refresh", home)
             self.assertIn('"$HOME/.config/', text)
             self.assertNotIn(str(home), text)
             self.assertEqual(text.count(installer.BEGIN), 1)
@@ -508,6 +526,393 @@ class UpdateTests(unittest.TestCase):
             (destination / "notes.md").write_text("mine")
             with self.assertRaisesRegex(ValueError, "Extra installed file"):
                 installer.verify_installed(destination, marker)
+
+
+def own_home(home, shell="/bin/bash", **extra):
+    """Run as if `home` were this user's own home ($HOME)."""
+    return mock.patch.dict(os.environ, {"HOME": str(home), "SHELL": shell, "ZDOTDIR": "", "XDG_CONFIG_HOME": "", **extra})
+
+
+def hooks_in(path):
+    return [h["command"] for g in json.loads(path.read_text())["hooks"]["SessionStart"] for h in g["hooks"]]
+
+
+class PortableHookTests(unittest.TestCase):
+    HOME = Path("/home/you")
+    SCRIPT = HOME / ".config/herdr-app/mods/agent-resume/agent_resume.py"
+    NEW = 'python3 "$HOME/.config/herdr-app/mods/agent-resume/agent_resume.py" hook claude'
+
+    def test_command_forms(self):
+        self.assertEqual(installer.hook_command(self.SCRIPT, "claude", self.HOME), self.NEW)
+        self.assertEqual(installer.hook_command(self.SCRIPT, "kiro"), f"python3 '{self.SCRIPT}' hook kiro")
+        self.assertEqual(installer.hook_command("/opt/agent_resume.py", "claude", self.HOME), "python3 '/opt/agent_resume.py' hook claude")
+        for bad in ("$x", "a`b", 'a"b', "a!b", "a\\b", "it's"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "No files changed"):
+                installer.hook_command(self.HOME / bad / "agent_resume.py", "claude", self.HOME)
+
+    def test_sh_expands_the_new_form(self):
+        out = subprocess.run(["sh", "-c", self.NEW.replace("python3", "printf %s").replace(" hook claude", "")],
+                             capture_output=True, text=True, env={"HOME": "/h", "PATH": os.environ["PATH"]})
+        self.assertEqual(out.stdout, "/h/.config/herdr-app/mods/agent-resume/agent_resume.py")
+
+    def test_an_old_hook_is_rewritten_where_it_is(self):
+        old = installer.hook_command(self.SCRIPT, "claude")
+        before = {"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "first"}]},
+                                             {"hooks": [{"type": "command", "command": old, "timeout": 10}]},
+                                             {"hooks": [{"type": "command", "command": "last"}]}]}}
+        after = installer.add_hook(before, self.NEW)
+        self.assertEqual([g["hooks"][0]["command"] for g in after["hooks"]["SessionStart"]], ["first", self.NEW, "last"])
+        self.assertTrue(installer.is_ours(after["hooks"]["SessionStart"][1]))
+        self.assertEqual(installer.remove_hook(after)["hooks"]["SessionStart"], [before["hooks"]["SessionStart"][0], before["hooks"]["SessionStart"][2]])
+
+    def test_agy_and_kiro_recognise_both_forms_in_place(self):
+        new = self.NEW.replace("claude", "agy")
+        agy = installer.add_agy_hook({"a": {}, "z": {}}, installer.hook_command(self.SCRIPT, "agy"))
+        agy = {"a": {}, "agent-resume": agy["agent-resume"], "z": {}}
+        moved = installer.add_agy_hook(agy, new)
+        self.assertEqual(list(moved), ["a", "agent-resume", "z"])
+        self.assertEqual(moved["agent-resume"]["SessionStart"][0]["command"], new)
+        self.assertEqual(installer.remove_agy_hook(moved), {"a": {}, "z": {}})
+        other = {"name": "mine", "trigger": "Stop", "action": {"type": "command", "command": "x"}}
+        kiro = installer.add_kiro_hook({"hooks": []}, installer.hook_command(self.SCRIPT, "kiro"))
+        kiro["hooks"].append(other)
+        moved = installer.add_kiro_hook(kiro, new)
+        self.assertEqual([h["name"] for h in moved["hooks"]], ["agent-resume-SessionStart", "agent-resume-UserPromptSubmit", "mine"])
+        self.assertEqual(moved["hooks"][0]["action"]["command"], new)
+        unnamed = {"hooks": [{"trigger": "Stop", "action": {"type": "command", "command": new}}, other]}
+        self.assertEqual(installer.remove_kiro_hook(unnamed)["hooks"], [other])
+
+    def test_install_writes_home_relative_hooks_for_shell_agents(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home, app = make_home(directory)
+            for folder in (".claude", ".codex", ".grok", ".gemini", ".kiro", ".pi/agent"):
+                (home / folder).mkdir(parents=True)
+            with own_home(home):
+                run_installer(home, app)
+            self.assertEqual(hooks_in(home / ".claude/settings.json"), ['python3 "$HOME/app/mods/agent-resume/agent_resume.py" hook claude'])
+            self.assertEqual(hooks_in(home / ".codex/hooks.json"), ['python3 "$HOME/app/mods/agent-resume/agent_resume.py" hook codex'])
+            self.assertEqual(hooks_in(home / ".grok/hooks/agent-resume.json"), ['python3 "$HOME/app/mods/agent-resume/agent_resume.py" hook grok'])
+            agy = json.loads((home / ".gemini/config/hooks.json").read_text())["agent-resume"]
+            self.assertEqual(agy["PreInvocation"][0]["command"], 'python3 "$HOME/app/mods/agent-resume/agent_resume.py" hook agy')
+            kiro = json.loads((home / ".kiro/hooks/agent-resume.json").read_text())["hooks"]
+            self.assertEqual(kiro[0]["action"]["command"], f"python3 '{app}/mods/agent-resume/agent_resume.py' hook kiro")
+            pi = (home / ".pi/agent/extensions/herdr-agent-resume.js").read_text()
+            self.assertIn('const script = process.env.HOME + "/app/mods/agent-resume/agent_resume.py";', pi)
+
+    def test_home_form_only_for_your_own_home(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            alice, profile = root / "alice", root / "profile"
+            for home in (alice, profile):
+                (home / ".claude").mkdir(parents=True)
+                (home / ".bashrc").write_text("")
+            # --home isn't $HOME: the app is under --home, and then under $HOME. Both absolute.
+            for app in (profile / "app", alice / "app"):
+                with self.subTest(app=app):
+                    app.mkdir()
+                    (app / "keys.json").write_text("{}")
+                    with own_home(alice):
+                        run_installer(profile, app, "--auto")
+                    script = app / "mods/agent-resume/agent_resume.py"
+                    self.assertEqual(hooks_in(profile / ".claude/settings.json"), [f"python3 '{script}' hook claude"])
+                    self.assertIn(f"python3 '{script}' here", (profile / ".bashrc").read_text())
+                    self.assertNotIn("$HOME/", (profile / ".bashrc").read_text())
+                    with own_home(alice):
+                        run_installer(profile, app, "--uninstall")
+            # $HOME is a symlink to the real folder: still your own home.
+            link = root / "link-home"
+            link.symlink_to(alice)
+            app = alice / "app2"
+            app.mkdir()
+            (app / "keys.json").write_text("{}")
+            with own_home(link):
+                run_installer(link, app, "--auto")
+            self.assertEqual(hooks_in(alice / ".claude/settings.json"), ['python3 "$HOME/app2/mods/agent-resume/agent_resume.py" hook claude'])
+            self.assertIn('"$HOME/app2/mods/agent-resume/agent_resume.py" here', (alice / ".bashrc").read_text())
+
+
+class DiscoveryTests(unittest.TestCase):
+    def test_copies_are_left_alone_and_shown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home, app = make_home(directory)
+            (home / ".claude").mkdir()
+            (home / ".claude-work").mkdir()
+            (home / ".claude-work/.claude.json").write_text("{}")
+            for name in (".claude-backup", ".claude.bak"):
+                (home / name).mkdir()
+                (home / name / ".claude.json").write_text("{}")
+            before = snapshot(home / ".claude-backup"), snapshot(home / ".claude.bak")
+            printed = run_installer(home, app, "--dry-run")
+            self.assertIn(f"Claude Code profile: {home / '.claude'}\n", printed)
+            self.assertIn(f"Claude Code profile: {home / '.claude-work'} (found by itself)", printed)
+            self.assertIn(f"Skipped {home / '.claude-backup'}: its name looks like a copy", printed)
+            run_installer(home, app)
+            self.assertEqual((snapshot(home / ".claude-backup"), snapshot(home / ".claude.bak")), before)
+            self.assertIn("hook claude", (home / ".claude-work/settings.json").read_text())
+            run_installer(home, app, "--uninstall")
+            # Both settings.json files were created by the install, and go again.
+            self.assertFalse((home / ".claude-work/settings.json").exists())
+            self.assertFalse((home / ".claude/settings.json").exists())
+            self.assertEqual((snapshot(home / ".claude-backup"), snapshot(home / ".claude.bak")), before)
+
+    def test_no_discover(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home, app = make_home(directory)
+            (home / ".claude").mkdir()
+            (home / ".claude-work").mkdir()
+            (home / ".claude-work/settings.json").write_text("{}")
+            printed = run_installer(home, app, "--no-discover")
+            self.assertNotIn(".claude-work", printed)
+            self.assertEqual((home / ".claude-work/settings.json").read_text(), "{}")
+            # --uninstall still looks in every profile.
+            (home / ".claude-work/settings.json").write_text(json.dumps(installer.add_hook({}, CMD)))
+            run_installer(home, app, "--uninstall", "--no-discover")
+            self.assertEqual(json.loads((home / ".claude-work/settings.json").read_text()), {"hooks": {}})
+
+    def test_a_broken_found_profile_is_skipped_but_not_the_main_one(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home, app = make_home(directory)
+            (home / ".claude").mkdir()
+            (home / ".claude-work").mkdir()
+            (home / ".claude-work/settings.json").write_text("{not json")
+            (home / ".claude-list").mkdir()
+            (home / ".claude-list/settings.json").write_text("[]")
+            printed = run_installer(home, app)
+            self.assertIn(f"Skipped {home / '.claude-work'}: can't use its settings.json", printed)
+            self.assertIn(f"Skipped {home / '.claude-list'}: can't use its settings.json", printed)
+            self.assertEqual((home / ".claude-work/settings.json").read_text(), "{not json")
+            printed = run_installer(home, app, "--uninstall")
+            self.assertIn("Skipped", printed)
+            self.assertFalse((app / "mods/agent-resume").exists())
+            # ~/.claude itself and a --claude-dir folder still stop the install.
+            with self.assertRaises(ValueError):
+                run_installer(home, app, "--claude-dir", str(home / ".claude-work"))
+            (home / ".claude/settings.json").write_text("[]")
+            with self.assertRaisesRegex(ValueError, "not a JSON object"):
+                run_installer(home, app)
+
+    def test_a_created_file_with_other_settings_stays(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home, app = make_home(directory)
+            (home / ".claude").mkdir()
+            run_installer(home, app)
+            settings = home / ".claude/settings.json"
+            settings.write_text(json.dumps({"model": "x", **json.loads(settings.read_text())}))
+            run_installer(home, app, "--update")
+            run_installer(home, app, "--uninstall")
+            self.assertEqual(json.loads(settings.read_text()), {"model": "x", "hooks": {}})
+
+
+@unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root can write read-only files")
+class ReadOnlyTests(unittest.TestCase):
+    def make_read_only_zshrc(self, home):
+        """~/.zshrc a link into a read-only store, as Nix home-manager makes it."""
+        store = home / "store"
+        store.mkdir()
+        (store / "zshrc").write_text("export A=1\n")
+        (store / "zshrc").chmod(0o444)
+        store.chmod(0o555)
+        (home / ".zshrc").symlink_to(store / "zshrc")
+        return store
+
+    def test_a_read_only_startup_file_under_auto_is_refused_up_front(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home, app = make_home(directory)
+            (home / ".claude").mkdir()
+            store = self.make_read_only_zshrc(home)
+            try:
+                before = snapshot(home)
+                out = StringIO()
+                with redirect_stdout(out), self.assertRaises(ValueError) as caught:
+                    run_installer(home, app, "--auto")
+                message = str(caught.exception)
+                self.assertIn(f"{home / '.zshrc'} links to {store / 'zshrc'}, which is read-only.", message)
+                self.assertIn("by hand, or run without --auto. No files changed.", message)
+                self.assertEqual(snapshot(home), before)
+                # Without --auto it installs and leaves the file alone.
+                run_installer(home, app)
+                self.assertEqual((store / "zshrc").read_text(), "export A=1\n")
+            finally:
+                store.chmod(0o755)
+
+    def test_a_read_only_settings_file_is_refused_up_front(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home, app = make_home(directory)
+            (home / ".claude").mkdir()
+            (home / ".claude/settings.json").write_text("{}")
+            (home / ".claude/settings.json").chmod(0o444)
+            before = snapshot(home)
+            with self.assertRaisesRegex(ValueError, r"settings.json is read-only. No files changed."):
+                run_installer(home, app)
+            self.assertEqual(snapshot(home), before)
+
+    def test_rollback_skips_unchanged_files_and_carries_on(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home, app = make_home(directory)
+            for folder in (".claude", ".codex", ".gemini/config"):
+                (home / folder).mkdir(parents=True)
+            (home / ".claude/settings.json").write_text('{"a": 1}')
+            real_restore, real_write = installer.restore, installer.write_hook
+
+            def failing_restore(path, saved, link):
+                if path.name == "settings.json":
+                    raise OSError("can't put it back")
+                real_restore(path, saved, link)
+
+            def fail_last(path, config, created=()):
+                if path.name == "hooks.json" and path.parent.name == "config":
+                    raise OSError("disk full")
+                real_write(path, config, created)
+            with mock.patch.object(installer, "restore", failing_restore), mock.patch.object(installer, "write_hook", fail_last):
+                with self.assertRaises(OSError) as caught:
+                    run_installer(home, app)
+            message = str(caught.exception)
+            self.assertTrue(message.startswith("disk full\n"), message)
+            self.assertIn("settings.json: can't put it back", message)
+            # The restore after the failing one still ran.
+            self.assertFalse((home / ".codex/hooks.json").exists())
+            self.assertFalse((app / "mods/agent-resume").exists())
+
+    def test_restore_leaves_an_unchanged_read_only_file_alone(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "ro").mkdir()
+            path = root / "ro/file"
+            path.write_text("same")
+            saved = root / "saved"
+            saved.write_text("same")
+            path.chmod(0o444)
+            (root / "ro").chmod(0o555)
+            try:
+                self.assertEqual(installer.restore_all([(path, saved)], {}), [])
+                saved.write_text("other")
+                [failure] = installer.restore_all([(path, saved), (root / "gone", None)], {})
+                self.assertTrue(failure.startswith(f"{path}: "), failure)
+            finally:
+                (root / "ro").chmod(0o755)
+
+
+class ShellDetectionTests(unittest.TestCase):
+    def test_fish_under_xdg_config_home(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home, app = make_home(directory)
+            (home / "xdg/fish").mkdir(parents=True)
+            with own_home(home, XDG_CONFIG_HOME=str(home / "xdg")):
+                printed = run_installer(home, app, "--auto")
+                self.assertTrue((home / "xdg/fish/conf.d/agent-resume.fish").is_file())
+                self.assertIn("Startup lines:", printed)
+                run_installer(home, app, "--uninstall")
+            self.assertFalse((home / "xdg/fish/conf.d/agent-resume.fish").exists())
+
+    def test_a_zsh_user_without_zshrc_gets_one_and_loses_it_again(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home, app = make_home(directory)
+            with own_home(home, shell="/bin/zsh"):
+                run_installer(home, app, "--auto")
+                self.assertIn(installer.BEGIN, (home / ".zshrc").read_text())
+                run_installer(home, app, "--uninstall")
+            self.assertFalse((home / ".zshrc").exists())
+            # Not for a home that isn't yours.
+            run_installer(home, app, "--auto")
+            self.assertFalse((home / ".zshrc").exists())
+
+    def test_notes_and_nothing_found(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home, app = make_home(directory)
+            printed = run_installer(home, app, "--auto", "--dry-run")
+            self.assertIn("No fish, bash or zsh startup file found, so --auto added no startup lines.", printed)
+            (home / ".bashrc").write_text("")
+            (home / ".bash_profile").write_text("export PATH=/x:$PATH\n")
+            (home / ".profile").write_text(". ~/.bashrc\n")  # not read: .bash_profile comes first
+            printed = run_installer(home, app, "--auto")
+            self.assertIn(f"Note: a bash login shell reads {home / '.bash_profile'}, which doesn't mention .bashrc", printed)
+            printed = run_installer(home, app, "--update", "--auto")
+            self.assertIn("Startup lines already up to date.", printed)
+            (home / ".bash_profile").write_text("[ -f ~/.bashrc ] && . ~/.bashrc\n")
+            self.assertIsNone(installer.bash_login_note(home))
+
+    def test_warns_without_python3(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home, app = make_home(directory)
+            with mock.patch.object(installer.shutil, "which", return_value=None):
+                printed = run_installer(home, app, "--dry-run")
+            self.assertIn("python3 isn't on PATH", printed)
+            self.assertIn("fail silently", printed)
+
+
+UPSTREAM = "4268d4013f6ce6ed0eca7ba2262348d7155ea955"  # v0.4.2, the release this fork starts from
+REPO = Path(__file__).resolve().parents[1]
+
+
+def upstream_tree(target):
+    """Upstream v0.4.2's files in `target`, or False when git or that commit isn't here."""
+    try:
+        archive = subprocess.run(["git", "-C", str(REPO), "archive", UPSTREAM], capture_output=True, check=True).stdout
+        subprocess.run(["tar", "-x", "-C", str(target)], input=archive, check=True)
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    return True
+
+
+class UpgradeTests(unittest.TestCase):
+    def test_upstream_install_then_update_then_uninstall(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            old_root = root / "upstream"
+            old_root.mkdir()
+            if not upstream_tree(old_root):
+                self.skipTest("upstream v0.4.2 isn't in this checkout (shallow clone?)")
+            old_spec = importlib.util.spec_from_file_location("old_installer", old_root / "scripts/install.py")
+            old = importlib.util.module_from_spec(old_spec)
+            old_spec.loader.exec_module(old)
+            home = root / "home"
+            app = home / ".config/herdr-app"
+            app.mkdir(parents=True)
+            (app / "keys.json").write_text('{"global": {"ctrl-shift-f": "layout.toggle:panel"}}')
+            (home / ".claude").mkdir()
+            claude = {"model": "x", "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "mine"}]}]}}
+            (home / ".claude/settings.json").write_text(json.dumps(claude))
+            (home / ".codex").mkdir()
+            (home / ".bashrc").write_text("export A=1\n")
+            before = snapshot(home, skip=app / "backups")
+            argv = ["install.py", "--home", str(home), "--app-home", str(app), "--no-adopt"]
+            with own_home(home), mock.patch.object(old.subprocess, "run"), mock.patch("sys.argv", argv + ["--auto"]), redirect_stdout(StringIO()):
+                old.main()
+            script = app / "mods/agent-resume/agent_resume.py"
+            self.assertEqual(hooks_in(home / ".claude/settings.json"), ["mine", f"python3 '{script}' hook claude"])
+            self.assertIn(f"'{script}' here", (home / ".bashrc").read_text())
+            # A hook added after ours keeps its place through the update.
+            settings = json.loads((home / ".claude/settings.json").read_text())
+            settings["hooks"]["SessionStart"].append({"hooks": [{"type": "command", "command": "later"}]})
+            (home / ".claude/settings.json").write_text(json.dumps(settings))
+            marker = json.loads((app / "mods/agent-resume" / installer.MARKER).read_text())
+            self.assertNotIn("created", marker)
+
+            with own_home(home):
+                run_installer(home, app, "--update")
+            new = 'python3 "$HOME/.config/herdr-app/mods/agent-resume/agent_resume.py" hook '
+            self.assertEqual(hooks_in(home / ".claude/settings.json"), ["mine", new + "claude", "later"])
+            self.assertEqual(hooks_in(home / ".codex/hooks.json"), [new + "codex"])
+            bashrc = (home / ".bashrc").read_text()
+            self.assertEqual(bashrc.count(installer.BEGIN), 1)
+            self.assertIn('"$HOME/.config/herdr-app/mods/agent-resume/agent_resume.py" here', bashrc)
+            self.assertNotIn(str(home), bashrc)
+            marker = json.loads((app / "mods/agent-resume" / installer.MARKER).read_text())
+            self.assertEqual(marker["version"], installer.VERSION)
+
+            with own_home(home):
+                run_installer(home, app, "--uninstall")
+            self.assertFalse((app / "mods/agent-resume").exists())
+            self.assertEqual((home / ".bashrc").read_text(), "export A=1\n")
+            self.assertEqual(hooks_in(home / ".claude/settings.json"), ["mine", "later"])
+            self.assertEqual(json.loads((app / "keys.json").read_text()), {"global": {"ctrl-shift-f": "layout.toggle:panel"}})
+            # upstream created hooks.json and never recorded it, so it stays (empty), as upstream's own uninstall leaves it.
+            self.assertEqual(json.loads((home / ".codex/hooks.json").read_text()), {"hooks": {}})
+            after = snapshot(home, skip=app / "backups")
+            for path in set(before) | set(after):
+                if path.endswith(("settings.json", "keys.json", "hooks.json")) or "/.codex" in path or "/mods" in path:
+                    continue
+                self.assertEqual(after.get(path), before.get(path), path)
 
 
 if __name__ == "__main__":

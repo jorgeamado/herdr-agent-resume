@@ -106,6 +106,8 @@ MAX_ARGS = 64
 MAX_ARG_LEN = 1024
 AGENT_NAMES = set().union(*(a["names"] for a in AGENTS.values()))
 SHELLS = {"fish", "bash", "zsh", "sh", "dash", "ksh", "mksh"}
+# Runtimes an npm-installed agent can show as, with its script as the first argument.
+INTERPRETERS = {"node", "nodejs", "node-MainThread", "bun", "deno"}
 # 8–128 characters. Pi custom ids may contain "_" and "."; Kiro V3 ids look like sess_<uuid>.
 SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$")
 # Typed into a shell between single quotes: no quotes, backslashes or control characters.
@@ -140,34 +142,96 @@ def _proc_linux(pid):
         return None
     comm = stat[stat.index("(") + 1:stat.rindex(")")]
     fields = stat[stat.rindex(")") + 2:].split()
-    argv0 = ""
-    try:
-        with open(f"/proc/{pid}/cmdline", "rb") as f:
-            argv0 = f.read().split(b"\0", 1)[0].decode("utf-8", "replace")
-    except OSError:
-        pass
+    argv = proc_argv(pid) or []
+    names = _names(comm, *argv[:1])
     # fields[0] is stat field 3 (state): ppid is field 4, starttime field 22.
-    return {"ppid": int(fields[1]), "names": _names(comm, argv0), "start": int(fields[19])}
+    return {"ppid": int(fields[1]), "names": names, "start": int(fields[19]),
+            "script": script_name(names, argv)}
+
+
+def _ps(pid, *fields):
+    """`ps -o <field>= ... -p <pid>` in the C locale (lstart is localized otherwise), or ""."""
+    args = ["ps", *[a for f in fields for a in ("-o", f + "=")], "-p", str(pid)]
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=5,
+                              env={**os.environ, "LC_ALL": "C"}).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def parse_ps(out):
+    """(ppid, start, comm) from `ps -o ppid= -o lstart= -o comm=` run with LC_ALL=C, or
+    None. procps and BSD/macOS ps both print lstart as "Sun Dec  6 13:47:24 2026" there
+    (macOS: strftime "%c"); comm comes last, as macOS gives a full path that may hold
+    spaces. `start` is the start in whole epoch seconds, or None when unreadable."""
+    parts = out.split(None, 6)
+    if len(parts) != 7 or not parts[0].isdigit():
+        return None
+    try:
+        start = int(time.mktime(time.strptime(" ".join(parts[1:6]), "%a %b %d %H:%M:%S %Y")))
+    except (ValueError, OverflowError):
+        return None
+    return int(parts[0]), start, parts[6]
 
 
 def _proc_ps(pid):
-    try:
-        out = subprocess.run(["ps", "-o", "ppid=", "-o", "comm=", "-p", str(pid)],
-                             capture_output=True, text=True, timeout=5).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return None
-    parts = out.split(None, 1)
-    if len(parts) != 2 or not parts[0].isdigit():
-        return None
-    return {"ppid": int(parts[0]), "names": _names(parts[1]), "start": None}
+    parsed = parse_ps(_ps(pid, "ppid", "lstart", "comm"))
+    if parsed:
+        ppid, start, comm = parsed
+    else:  # a ps without lstart: no start time, as before
+        parts = _ps(pid, "ppid", "comm").split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            return None
+        ppid, start, comm = int(parts[0]), None, parts[1]
+    names = _names(comm)
+    # `ps` joins argv with spaces: good enough to name a script, never to rebuild argv.
+    argv = _ps(pid, "args").split() if names & INTERPRETERS else []
+    info = {"ppid": ppid, "names": names, "start": start, "script": script_name(names, argv)}
+    if start is not None:
+        info["started"] = start + 1  # lstart drops the fraction: the latest it can have started
+    return info
 
 
 def _names(*raw):
     return {os.path.basename(n.strip()).lstrip("-") for n in raw if n and n.strip()}
 
 
+def _script_at(names, argv):
+    """Index in `argv` of the script an interpreter (node, bun, deno) runs: its first
+    non-option argument. None for anything else."""
+    if not names & INTERPRETERS:
+        return None
+    for i, arg in enumerate(argv[1:], 1):
+        if isinstance(arg, str) and arg and not arg.startswith("-"):
+            return i
+    return None
+
+
+def script_name(names, argv):
+    """What an interpreter process runs, by name: an npm-installed agent can show as
+    `node /usr/bin/codex ...`. The script's basename without .js/.mjs/.cjs, or None."""
+    i = _script_at(names, argv or [])
+    return (re.sub(r"\.[cm]?js$", "", os.path.basename(argv[i])) or None) if i else None
+
+
+def agent_names(info):
+    """A process's names, with the script it runs when it is an interpreter."""
+    script = info.get("script")
+    return info["names"] | {script} if script else info["names"]
+
+
+def fg_names(fg):
+    """The names of a terminal's foreground (an `hc get` record's `foreground`)."""
+    argv = [a for a in (fg.get("argv") or []) if isinstance(a, str)]
+    names = _names(fg.get("name") or "", *argv[:1])
+    script = script_name(names, argv)
+    return names | {script} if script else names
+
+
 def proc(pid):
-    """{ppid, names, start} of a process, or None when it's gone."""
+    """{ppid, names, start, script} of a process, or None when it's gone. `start` tells
+    a process from a later one with the same pid (clock ticks after boot on Linux, epoch
+    seconds from `ps` elsewhere, None when unknown)."""
     if not isinstance(pid, int) or pid <= 0:
         return None
     if os.path.isdir("/proc/self"):
@@ -192,7 +256,7 @@ def find_agent(agent, pid, lookup=proc):
         info = lookup(pid) if pid and pid > 1 else None
         if not info:
             return None
-        if info["names"] & names:
+        if agent_names(info) & names:
             return pid
         pid = info["ppid"]
     return None
@@ -225,8 +289,9 @@ def placement(agent_pid, shell_pid, lookup=proc):
     if agent_pid == shell_pid:
         return "direct"
     info = lookup(agent_pid)
+    own = agent_names(info) & AGENT_NAMES if info else set()
     pid = info["ppid"] if info else None
-    for _ in range(64):
+    for step in range(64):
         if pid == shell_pid:
             return "direct"
         info = lookup(pid) if pid and pid > 1 else None
@@ -234,15 +299,21 @@ def placement(agent_pid, shell_pid, lookup=proc):
             return "outside"
         if info["names"] & AGENT_NAMES:
             return "nested"
+        # An interpreter running an agent's script is that agent too, except right above
+        # the same agent: there it is its launcher (npm's codex runs the native binary).
+        if info.get("script") in AGENT_NAMES and not (step == 0 and info["script"] in own):
+            return "nested"
         pid = info["ppid"]
     return "outside"
 
 
 def shell_age(pid):
-    """Seconds since the process started, or None when unknown."""
+    """Seconds since the process started (at least), or None when unknown."""
     info = proc(pid)
     if not info or info.get("start") is None:
         return None
+    if info.get("started") is not None:  # from `ps`: epoch seconds
+        return max(0.0, time.time() - info["started"])
     try:
         with open("/proc/stat") as f:
             btime = next(int(line.split()[1]) for line in f if line.startswith("btime "))
@@ -253,11 +324,15 @@ def shell_age(pid):
 
 def wait_exit(pid):
     """Block until `pid` exits."""
+    fd = None
     if hasattr(os, "pidfd_open"):
         try:
             fd = os.pidfd_open(pid)
-        except OSError:
+        except ProcessLookupError:
             return
+        except OSError:
+            pass  # refused (old kernel, a sandbox): poll instead
+    if fd is not None:
         try:
             poller = select.poll()
             poller.register(fd, select.POLLIN)
@@ -343,8 +418,34 @@ def flat(groups):
 
 # ---------------------------------------------------------------- herdr-core
 
-def hc_path():
-    return shutil.which("hc") or os.path.expanduser("~/.local/bin/hc")
+# Where hc may be when a hook or the popup runs with a short PATH (macOS GUI apps).
+HC_PLACES = ("~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin")
+
+
+def _executable(path):
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def hc_path(env=None):
+    """herdr-core's CLI: $AGENT_RESUME_HC, else `hc` on PATH or in HC_PLACES, else (the
+    same program, which `hc` links to) `herdr-core`. Raises HcError when there's none."""
+    env = os.environ if env is None else env
+    override = env.get("AGENT_RESUME_HC")
+    if override:
+        path = os.path.expanduser(override)
+        if not _executable(path):
+            raise HcError(f"AGENT_RESUME_HC={override} is not an executable file")
+        return path
+    for name in ("hc", "herdr-core"):
+        found = shutil.which(name, path=env.get("PATH"))
+        if found:
+            return found
+        for folder in HC_PLACES:
+            path = os.path.join(os.path.expanduser(folder), name)
+            if _executable(path):
+                return path
+    raise HcError("can't find hc, Herdr's command-line tool: it isn't on PATH or in "
+                  + ", ".join(HC_PLACES) + " (set AGENT_RESUME_HC to its path)")
 
 
 def hc(args, plain=False, timeout=10):
@@ -610,7 +711,9 @@ def remember(term, agent, session, cwd, transcript, agent_pid, shell, watcher=Tr
         label["env"] = {HOME_VARS[agent]: home}
     argv = proc_argv(agent_pid) if launch_args is None else None
     if launch_args is not None or argv:
-        label["args"] = flat(launch_flags(agent, launch_args if launch_args is not None else argv[1:]))
+        if launch_args is None:  # `node /usr/bin/claude --model x`: the agent's flags follow its script
+            launch_args = argv[(_script_at(_names(argv[0]), argv) or 0) + 1:]
+        label["args"] = flat(launch_flags(agent, launch_args))
     hc(["label", term, f"{LABEL}={json.dumps(label, separators=(',', ':'), ensure_ascii=False)}"], timeout=HOOK_HC_TIMEOUT)
     if watcher:
         subprocess.Popen([sys.executable, os.path.abspath(__file__), "watch", term, str(agent_pid), str(shell)],
@@ -649,9 +752,12 @@ def claude_session_of(pid, home=None, config=None, lookup=proc):
     if info.get("pid") != pid or info.get("kind") not in (None, "interactive") or not valid_session(session):
         return None
     # A file left by an earlier process that had the same pid names another session.
+    # Compared only with /proc's clock ticks, the form Claude writes on Linux; a `ps`
+    # start (no /proc) is in another form.
     started = info.get("procStart")
     live = lookup(pid) if started is not None else None
-    if live and live.get("start") is not None and str(live["start"]) != str(started):
+    if (live and live.get("start") is not None and live.get("started") is None
+            and str(live["start"]) != str(started)):
         return None
     found = glob.glob(os.path.join(config, "projects", "*", f"{session}.jsonl"))
     if not found or not isinstance(cwd, str):
@@ -666,7 +772,7 @@ def adopt():
     for terminal in gather():
         fg, shell = terminal.get("foreground") or {}, terminal.get("pid")
         agent_pid = fg.get("pid")
-        if not shell or not agent_pid or not (_names(fg.get("name") or "") & AGENTS["claude"]["names"]):
+        if not shell or not agent_pid or not (fg_names(fg) & AGENTS["claude"]["names"]):
             continue
         item = {"terminal": terminal["address"], "where": (terminal.get("labels") or {}).get("where"), "agent": "claude"}
         label = read_label(terminal.get("labels"))
@@ -689,34 +795,45 @@ def adopt():
     return {"adopted": adopted, "skipped": skipped}
 
 
-def shutting_down():
+def manager_state(user=False):
+    """What `systemctl [--user] is-system-running` prints ("running", "stopping", ...),
+    or None when there's no systemctl or it can't reach the manager."""
+    args = ["systemctl", *(["--user"] if user else []), "is-system-running"]
+    try:
+        # Exits non-zero for anything but "running": only the printed state counts.
+        return subprocess.run(args, capture_output=True, text=True, timeout=3).stdout.strip() or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def shutting_down(user_seen=False):
     """True while the machine or this user's service manager is stopping (shutdown,
-    reboot, logout). Agents can die then before their shells. Without systemd: False."""
-    for args in (["systemctl", "is-system-running"], ["systemctl", "--user", "is-system-running"]):
-        try:
-            # Exits non-zero for anything but "running": only the printed state counts.
-            out = subprocess.run(args, capture_output=True, text=True, timeout=3).stdout
-        except (OSError, subprocess.SubprocessError):
-            continue
-        if out.strip() == "stopping":
-            return True
-    return False
+    reboot, logout). Agents can die then before their shells. `user_seen`: the user
+    manager answered earlier, so not reaching it now means it went away (a logout
+    without lingering). Without systemd: False."""
+    if manager_state() == "stopping":
+        return True
+    state = manager_state(user=True)
+    return state == "stopping" or (user_seen and state is None)
 
 
 def watch(term, agent_pid, shell):
     """Runs detached beside an agent. When the agent exits and its terminal's program is
     still the same one, the person quit it: forget the session. When the terminal went
-    with it (reboot, logout, core restart, pane closed), keep it for `resume`."""
+    with it (reboot, logout, core restart, pane closed), keep it for `resume`.
+    A signal that stops the watcher (SIGTERM, SIGHUP) keeps the session too: it ends the
+    process before anything is forgotten."""
     lock = runtime_lock(f"watch-{agent_pid}")
     if lock is None:
         return "already watched"
+    user_seen = manager_state(user=True) is not None
     wait_exit(agent_pid)
     time.sleep(EXIT_GRACE)
     if not alive(shell):
         return "terminal went with it"
     # Checked before `hc get`, which could start a core the shutdown just stopped,
     # and again before forgetting, in case the shutdown began meanwhile.
-    if shutting_down():
+    if shutting_down(user_seen):
         return "kept: the system is stopping"
     terminal = hc_json(["get", term])
     if terminal.get("state") != "live" or terminal.get("pid") != shell:
@@ -724,7 +841,7 @@ def watch(term, agent_pid, shell):
     label = read_label(terminal.get("labels"))
     if not label or label.get("pid") != agent_pid:
         return "a newer session took over"
-    if shutting_down():
+    if shutting_down(user_seen):
         return "kept: the system is stopping"
     hc(["label", term, f"{LABEL}="])
     return "forgot " + label["session"]
@@ -749,7 +866,7 @@ def starting_agent(terminal, agent):
     to become it: the shell brought it back by itself."""
     fg = terminal.get("foreground") or {}
     argv = [a for a in (fg.get("argv") or [])[:3] if isinstance(a, str)]
-    names = _names(fg.get("name") or "", *argv)
+    names = _names(fg.get("name") or "", *argv) | fg_names(fg)
     return bool(names & AGENTS[agent]["names"]) or "agent_resume.py" in names
 
 
@@ -878,8 +995,9 @@ def failed_start(address, boot):
 
 def not_ready(terminal, item, boot, shell=None):
     """Why the planned `item` can't be typed into `terminal` (a fresh `hc get`) right
-    now, or None. `shell`: the shell seen before, which must still be the one there."""
-    if claim_holder(item["agent"], item["session"]):
+    now, or None. `shell`: the shell seen before, which must still be the one there.
+    A claim held by this very process (`here` typing it) doesn't count."""
+    if claim_holder(item["agent"], item["session"]) not in (None, os.getpid()):
         return BY_SHELL
     if terminal.get("state") != "live":
         return "the terminal closed"
@@ -917,8 +1035,8 @@ def resume(dry_run=False, wait=START_WAIT):
             reason = not_ready(terminal, item, boot)
             if not reason:
                 age = shell_age(terminal["pid"])
-                if age is not None and age < SHELL_SETTLE:
-                    time.sleep(SHELL_SETTLE - age)
+                if age is None or age < SHELL_SETTLE:  # unknown: give it the whole time
+                    time.sleep(SHELL_SETTLE if age is None else SHELL_SETTLE - age)
                     # Its shell may have brought the agent back meanwhile (`here`), or the
                     # person started something: look again right before typing.
                     reason = not_ready(hc_json(["get", item["terminal"]]), item, boot, terminal["pid"])
@@ -950,8 +1068,11 @@ def _claim_path(agent, session):
 
 
 def _stamp(pid):
+    """"<pid> <start>", which a later process with the same pid can't match; None when
+    the start can't be read. (Older stamps of a process with no known start read
+    "<pid> None": nothing matches them, so they never pass for a live claim.)"""
     info = proc(pid)
-    return f"{pid} {info.get('start')}" if info else None
+    return f"{pid} {info['start']}" if info and info.get("start") is not None else None
 
 
 def claim_holder(agent, session):
@@ -962,12 +1083,14 @@ def claim_holder(agent, session):
         pid = int(saved.split()[0])
     except (OSError, ValueError, IndexError):
         return None
-    return pid if _stamp(pid) == saved else None
+    stamp = _stamp(pid)
+    return pid if stamp and stamp == saved else None
 
 
 def claim(agent, session):
     """Mark the session as being resumed by this process (which becomes the agent).
-    False when another writer or live agent already holds it."""
+    False when another writer or live agent already holds it, None when this process
+    can't be told apart from a later one (its start time can't be read)."""
     # Separate names: a session ending in '.lock' must not be another claim's lock.
     lock = runtime_lock(f"claim-guard-{agent}-{session}")
     if lock is None:
@@ -982,7 +1105,7 @@ def claim(agent, session):
         with os.fdopen(fd, "w") as f:
             stamp = _stamp(os.getpid())
             if stamp is None:
-                return False
+                return None
             f.write(stamp)
         return True
     finally:
@@ -1141,6 +1264,64 @@ def printable(text):
     return re.sub(r"[\x00-\x1f\x7f-\x9f]", "?", text)
 
 
+PROMPT_SETTLE = 0.5  # once `here` handed the terminal back, before typing into its shell
+
+
+def program_of(argv):
+    """The program an argv runs: for `env NAME=value ... cmd`, `cmd`."""
+    i = 1 if argv[:1] == ["env"] else 0
+    while i and i < len(argv) and "=" in argv[i] and not argv[i].startswith("-"):
+        i += 1
+    return argv[i] if i < len(argv) else ""
+
+
+def type_when_ready(term, label, shell, typed, boot):
+    """Wait until this shell is at its prompt (its `here` exited), then type `typed`
+    into it once, as `resume` would. Returns what happened."""
+    item = {"agent": label["agent"], "session": label["session"]}
+    deadline = time.monotonic() + START_WAIT
+    for settle in (False, True):
+        while True:
+            time.sleep(PROMPT_SETTLE if settle else 0.2)
+            why = not_ready(hc_json(["get", term]), item, boot, shell)
+            # BY_SHELL: `here` itself is still in front.
+            if why != BY_SHELL or settle or time.monotonic() >= deadline:
+                break
+        if why:
+            return "not typed: " + why
+    hc(["send", term, typed], plain=True)
+    time.sleep(VERIFY_WAIT)  # holding the claim, so a pass leaves it alone meanwhile
+    return failed_start(term, boot) or "typed it into its shell"
+
+
+def type_later(term, label, shell, typed):
+    """From a detached child: claim the session, wait for this shell's prompt and type
+    `typed` into it. The shell goes on meanwhile. Returns the claim's answer (True,
+    False, or None when the child couldn't make one)."""
+    read, write = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.close(read)
+            os.setsid()
+            null = os.open(os.devnull, os.O_RDWR)
+            for fd in (0, 1, 2):
+                os.dup2(null, fd)
+            got = claim(label["agent"], label["session"])
+            os.write(write, {True: b"1", False: b"0"}.get(got, b"-"))
+            os.close(write)
+            if got:
+                outcome = type_when_ready(term, label, shell, typed, boot_id())
+                log("here", terminal=term, agent=label["agent"], session=label["session"], outcome=outcome)
+        except BaseException as error:
+            log("here", terminal=term, outcome=f"error: {error}")
+        os._exit(0)
+    os.close(write)
+    with os.fdopen(read, "rb") as f:
+        answer = f.read(1)
+    return {b"1": True, b"0": False}.get(answer)
+
+
 def here(env=None, shell_pid=None):
     """Called by a starting shell. Starts the agent when its terminal lost one and
     returns its exit code; returns why not otherwise."""
@@ -1154,14 +1335,30 @@ def here(env=None, shell_pid=None):
     label, why = decide_here(terminal, shell_pid or os.getppid(), boot_id())
     if why:
         return why
-    if not claim(label["agent"], label["session"]):
-        return "resumed in another terminal"
     argv = resume_argv(label)
+    program = program_of(argv)
+    typed = None
+    if label["agent"] != "kiro" and not shutil.which(program):
+        # Not a program on this PATH: maybe a shell function or alias, which only the
+        # shell can run. Type the command in, as Ctrl+Shift+R would.
+        typed = command(label)
+        if typed is None:
+            return f"couldn't start {program}: it isn't on PATH, and its folder can't be typed safely"
+        got = type_later(term, label, terminal["pid"], typed)
+    else:
+        got = claim(label["agent"], label["session"])
+    if got is None:
+        return "couldn't claim the session: this process's start time can't be read"
+    if not got:
+        return "resumed in another terminal"
     where = (terminal.get("labels") or {}).get("where")
-    log("here", terminal=term, where=where, agent=label["agent"], session=label["session"])
+    log("here", terminal=term, where=where, agent=label["agent"], session=label["session"],
+        **({"outcome": "typing it, " + program + " isn't on PATH"} if typed else {}))
     shown = printable(f"{' '.join(_quote(a) for a in argv)} in {label['cwd']}")
     sys.stderr.write(f"\033[2magent-resume: {shown}\033[0m\n")
     sys.stderr.flush()
+    if typed:
+        return "typing it into the shell"
     try:
         if label["agent"] == "kiro":
             return run_kiro(term, label, terminal["pid"])

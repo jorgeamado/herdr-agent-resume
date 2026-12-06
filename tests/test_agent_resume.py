@@ -845,6 +845,7 @@ class HereOutputTests(unittest.TestCase):
              mock.patch.object(ar, "decide_here", return_value=(saved, None)), \
              mock.patch.object(ar, "claim", return_value=True), \
              mock.patch.object(ar, "needs_own_job", return_value=False), \
+             mock.patch.object(ar.shutil, "which", return_value="/usr/bin/claude"), \
              mock.patch.object(ar, "_default_signals"), \
              mock.patch.object(ar, "log"), \
              mock.patch.object(ar.os, "chdir") as chdir, \
@@ -872,10 +873,14 @@ class WatchTests(unittest.TestCase):
              mock.patch.object(ar, "wait_exit"), \
              mock.patch.object(ar.time, "sleep"), \
              mock.patch.object(ar, "alive", return_value=True), \
-             mock.patch.object(ar, "shutting_down", side_effect=list(stopping)), \
+             mock.patch.object(ar, "manager_state", return_value="running"), \
+             mock.patch.object(ar, "shutting_down", side_effect=list(stopping)) as down, \
              mock.patch.object(ar, "hc_json", return_value=current) as get, \
              mock.patch.object(ar, "hc") as hc:
-            return ar.watch("t1", 200, 100), get, hc
+            outcome = ar.watch("t1", 200, 100)
+        for call in down.call_args_list:
+            self.assertEqual(call.args, (True,))   # the user manager answered at the start
+        return outcome, get, hc
 
     def test_forgets_a_session_the_person_quit(self):
         outcome, get, hc = self.watch([False, False])
@@ -936,6 +941,420 @@ class RuntimeDirTests(unittest.TestCase):
              mock.patch("sys.stdout", new_callable=StringIO) as out:
             self.assertEqual(ar.main(["agent_resume.py", "resume"]), 1)
         self.assertEqual(json.loads(out.getvalue()), {"error": "not private"})
+
+class WaitExitTests(unittest.TestCase):
+    def test_only_a_gone_process_ends_the_wait_at_once(self):
+        with mock.patch.object(ar.os, "pidfd_open", side_effect=ProcessLookupError(3, "gone"), create=True), \
+             mock.patch.object(ar, "alive") as alive:
+            ar.wait_exit(1234)
+        alive.assert_not_called()
+
+    def test_refused_pidfds_fall_back_to_polling(self):
+        import errno
+        for code in (errno.ENOSYS, errno.EPERM, errno.EACCES):
+            with self.subTest(code=code), \
+                 mock.patch.object(ar.os, "pidfd_open", side_effect=OSError(code, "refused"), create=True), \
+                 mock.patch.object(ar, "alive", side_effect=[True, True, False]) as alive, \
+                 mock.patch.object(ar.time, "sleep") as sleep:
+                ar.wait_exit(1234)
+            self.assertEqual(alive.call_count, 3)
+            self.assertEqual(sleep.call_count, 2)
+
+
+# `ps -o ppid= -o lstart= -o comm= -p <pid>` under LC_ALL=C, captured.
+PS_LINUX = "  614131 Sun Dec  6 13:47:24 2026 claude\n"           # procps-ng 4.0.7
+PS_LINUX_INIT = "      0 Fri Dec  4 21:17:52 2026 systemd\n"
+PS_MAC = "  501 Mon Jan 13 09:05:01 2025 /opt/homebrew/Cellar/node/23.6.0/bin/node\n"   # BSD ps: comm is a path
+PS_MAC_SPACES = "    1 Tue Feb  3 18:00:09 2026 /Applications/Visual Studio Code.app/Contents/MacOS/Electron\n"
+
+
+def local_epoch(*fields):
+    return int(time.mktime((*fields, 0, 0, -1)))
+
+
+class PsTests(unittest.TestCase):
+    def test_parses_procps_and_macos_samples(self):
+        self.assertEqual(ar.parse_ps(PS_LINUX.strip()), (614131, local_epoch(2026, 12, 6, 13, 47, 24), "claude"))
+        self.assertEqual(ar.parse_ps(PS_LINUX_INIT.strip())[:2], (0, local_epoch(2026, 12, 4, 21, 17, 52)))
+        self.assertEqual(ar.parse_ps(PS_MAC.strip()),
+                         (501, local_epoch(2025, 1, 13, 9, 5, 1), "/opt/homebrew/Cellar/node/23.6.0/bin/node"))
+        self.assertEqual(ar.parse_ps(PS_MAC_SPACES.strip())[2],
+                         "/Applications/Visual Studio Code.app/Contents/MacOS/Electron")
+
+    def test_refuses_what_it_cannot_read(self):
+        for out in ("", "614131", "614131 claude", "x Sun Dec  6 13:47:24 2026 claude",
+                    "614131 So Dez  6 13:47:24 2026 claude",      # localized: never run that way
+                    "614131 2026-12-06 13:47:24 claude"):
+            self.assertIsNone(ar.parse_ps(out), out)
+
+    def test_ps_runs_in_the_c_locale(self):
+        with mock.patch.object(ar.subprocess, "run",
+                               return_value=ar.subprocess.CompletedProcess([], 0, stdout=PS_LINUX)) as run:
+            self.assertEqual(ar._ps(7, "ppid", "lstart", "comm"), PS_LINUX.strip())
+        self.assertEqual(run.call_args.args[0], ["ps", "-o", "ppid=", "-o", "lstart=", "-o", "comm=", "-p", "7"])
+        self.assertEqual(run.call_args.kwargs["env"]["LC_ALL"], "C")
+        with mock.patch.object(ar.subprocess, "run", side_effect=FileNotFoundError("ps")):
+            self.assertEqual(ar._ps(7, "ppid"), "")
+
+    def test_proc_without_proc(self):
+        outputs = {("ppid", "lstart", "comm"): PS_MAC.strip(), ("args",): "node /opt/homebrew/bin/claude --model opus"}
+        with mock.patch.object(ar, "_ps", side_effect=lambda pid, *f: outputs.get(f, "")), \
+             mock.patch.object(ar.os.path, "isdir", return_value=False):
+            info = ar.proc(42)
+        start = local_epoch(2025, 1, 13, 9, 5, 1)
+        self.assertEqual(info, {"ppid": 501, "names": {"node"}, "start": start, "script": "claude",
+                                "started": start + 1})
+        # A ps without lstart: as before, no start time.
+        outputs = {("ppid", "comm"): "1 /usr/local/bin/claude"}
+        with mock.patch.object(ar, "_ps", side_effect=lambda pid, *f: outputs.get(f, "")) as ps:
+            self.assertEqual(ar._proc_ps(42), {"ppid": 1, "names": {"claude"}, "start": None, "script": None})
+        self.assertNotIn(("args",), [c.args[1:] for c in ps.call_args_list])   # not an interpreter
+        with mock.patch.object(ar, "_ps", return_value=""):
+            self.assertIsNone(ar._proc_ps(42))
+
+    def test_shell_age_from_ps(self):
+        now = time.time()
+        for started, age in ((now - 10, 10), (now + 0.5, 0.0)):   # whole seconds: never more than it is
+            with mock.patch.object(ar, "proc", return_value={"ppid": 1, "names": {"zsh"}, "start": 1, "started": started}):
+                self.assertAlmostEqual(ar.shell_age(5), age, delta=0.5)
+        with mock.patch.object(ar, "proc", return_value={"ppid": 1, "names": {"zsh"}, "start": None}):
+            self.assertIsNone(ar.shell_age(5))
+
+    def test_a_ps_start_is_not_compared_with_claudes_procstart(self):
+        with tempfile.TemporaryDirectory() as home:
+            ClaudeRegistryTests.registry(os.path.join(home, ".claude"), 40, SID, start=1234)
+            ps_start = lambda pid: {"ppid": 1, "names": {"claude"}, "start": 1736755501, "started": 1736755502}
+            self.assertIsNotNone(ar.claude_session_of(40, home, lookup=ps_start))
+
+
+class ClaimIdentityTests(unittest.TestCase):
+    def test_claims_need_a_start_time(self):
+        with tempfile.TemporaryDirectory() as run, mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": run}):
+            with mock.patch.object(ar, "proc", return_value={"ppid": 1, "names": {"python3"}, "start": None}):
+                self.assertIsNone(ar._stamp(os.getpid()))
+                self.assertIsNone(ar.claim("claude", SID))
+                self.assertIsNone(ar.claim_holder("claude", SID))
+
+    def test_an_old_stamp_without_a_start_is_never_a_live_claim(self):
+        with tempfile.TemporaryDirectory() as run, mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": run}):
+            Path(ar._claim_path("claude", SID)).write_text(f"{os.getpid()} None")   # upstream, no /proc
+            for start in (None, 1736755501):
+                with mock.patch.object(ar, "proc", return_value={"ppid": 1, "names": {"x"}, "start": start}):
+                    self.assertIsNone(ar.claim_holder("claude", SID), start)
+            with mock.patch.object(ar, "proc", return_value={"ppid": 1, "names": {"x"}, "start": 1736755501}):
+                self.assertTrue(ar.claim("claude", SID))
+                self.assertEqual(Path(ar._claim_path("claude", SID)).read_text(), f"{os.getpid()} 1736755501")
+                self.assertEqual(ar.claim_holder("claude", SID), os.getpid())
+            # The pid reused by a later process: another start.
+            with mock.patch.object(ar, "proc", return_value={"ppid": 1, "names": {"x"}, "start": 1736759999}):
+                self.assertIsNone(ar.claim_holder("claude", SID))
+
+    def test_here_says_when_it_cannot_claim(self):
+        with mock.patch.object(ar, "hc_json", return_value=terminal(lbl=label(shell=100))), \
+             mock.patch.object(ar, "decide_here", return_value=(ar.read_label({ar.LABEL: json.dumps(label())}), None)), \
+             mock.patch.object(ar.shutil, "which", return_value="/usr/bin/claude"), \
+             mock.patch.object(ar, "claim", return_value=None):
+            self.assertTrue(ar.here(env={"HC_TERMINAL_ID": "t1"}, shell_pid=300).startswith("couldn't claim"))
+
+    def test_resume_waits_the_whole_settle_time_when_the_age_is_unknown(self):
+        race = ResumeRaceTests()
+        out, get, hc, sleep = race.run_resume(lambda lbl: terminal(lbl=lbl), age=None)
+        self.assertEqual(len(out["resumed"]), 1)
+        self.assertEqual(get.call_count, 2)               # looked again after the wait
+        sleep.assert_any_call(ar.SHELL_SETTLE)
+        out, get, hc, sleep = race.run_resume(lambda lbl: terminal(lbl=lbl, fg_pid=301, fg_name="claude"), age=None)
+        self.assertEqual([s["reason"] for s in out["skipped"]], [ar.BY_SHELL])
+        hc.assert_not_called()
+
+
+class InterpreterTests(unittest.TestCase):
+    def test_script_names(self):
+        cases = [({"node"}, ["node", "/usr/bin/claude", "--model", "x"], "claude"),
+                 ({"node"}, ["node", "--no-warnings", "/opt/codex/bin/codex.js"], "codex"),
+                 ({"bun"}, ["bun", "/x/pi.mjs"], "pi"), ({"deno"}, ["deno", "x/grok.cjs"], "grok"),
+                 ({"node"}, ["node"], None), ({"node"}, ["node", "--inspect"], None),
+                 ({"python3"}, ["python3", "/usr/bin/claude"], None),       # not an interpreter we know
+                 ({"claude"}, ["claude", "--resume", SID], None)]
+        for names, argv, expected in cases:
+            self.assertEqual(ar.script_name(names, argv), expected, argv)
+
+    def test_foreground_names(self):
+        self.assertEqual(ar.fg_names({"name": "claude", "argv": ["claude"]}), {"claude"})   # native Claude, as Herdr shows it
+        self.assertIn("claude", ar.fg_names({"name": "node", "argv": ["node", "/usr/bin/claude"]}))
+        self.assertNotIn("claude", ar.fg_names({"name": "vim", "argv": ["vim", "claude"]}))
+        self.assertEqual(ar.fg_names({"name": "node", "argv": ["node", "server.js"]}), {"node", "server"})
+        self.assertEqual(ar.fg_names({}), set())
+
+    # 30 fish (the terminal). npm claude: 40 node(claude). npm codex: 60 node(codex) -> 70 codex.
+    TREE = {30: (20, {"fish"}, None), 20: (1, {"herdr-core"}, None),
+            40: (30, {"node"}, "claude"), 41: (40, {"bash"}, None), 42: (41, {"claude"}, None),  # claude -p from a tool
+            43: (41, {"node"}, "some-tool"), 44: (40, {"codex"}, None),                         # codex straight under it
+            60: (30, {"node"}, "codex"), 70: (60, {"codex"}, None), 71: (70, {"sh"}, None),
+            80: (30, {"node"}, "server"), 81: (80, {"claude"}, None),                           # claude under a server
+            90: (30, {"bash"}, None), 91: (90, {"node"}, "codex"), 92: (91, {"bash"}, None), 93: (92, {"codex"}, None)}
+
+    def lookup(self, pid):
+        if pid not in self.TREE:
+            return None
+        ppid, names, script = self.TREE[pid]
+        return {"ppid": ppid, "names": names, "start": None, "script": script}
+
+    def test_finds_an_agent_that_shows_as_its_interpreter(self):
+        self.assertEqual(ar.find_agent("claude", 41, self.lookup), 40)
+        self.assertEqual(ar.find_agent("codex", 71, self.lookup), 70)   # the native binary, nearest
+        self.assertEqual(ar.find_agent("claude", 43, self.lookup), 40)   # its tool `node some-tool.js` isn't
+        self.assertIsNone(ar.find_agent("codex", 43, self.lookup))
+        self.assertIsNone(ar.find_agent("claude", 80, self.lookup))
+
+    def test_placement_with_interpreters(self):
+        self.assertEqual(ar.placement(40, 30, self.lookup), "direct")
+        self.assertEqual(ar.placement(70, 30, self.lookup), "direct")   # through npm codex's own launcher
+        self.assertEqual(ar.placement(42, 30, self.lookup), "nested")   # node(claude) is an agent above it
+        self.assertEqual(ar.placement(44, 30, self.lookup), "nested")   # another agent, even right above
+        self.assertEqual(ar.placement(81, 30, self.lookup), "direct")   # `node server.js` is no agent
+        self.assertEqual(ar.placement(93, 90, self.lookup), "nested")   # same agent, but not right above: nested
+
+    def test_adopt_and_starting_agent_see_npm_claude(self):
+        fg = {"pid": 301, "name": "node", "argv": ["node", "/usr/lib/node_modules/x/cli.js"]}
+        term = {**terminal(lbl=label()), "foreground": fg}
+        self.assertFalse(ar.starting_agent(term, "claude"))
+        fg["argv"] = ["node", "/usr/bin/claude", "--resume", SID]
+        self.assertTrue(ar.starting_agent(term, "claude"))
+        with tempfile.TemporaryDirectory() as home:
+            ClaudeRegistryTests.registry(os.path.join(home, ".claude"), 41, SID)
+            terms = [terminal("t1", pid=30, fg_pid=41, fg_name="node"), terminal("t2", pid=31, fg_pid=42, fg_name="node")]
+            terms[0]["foreground"]["argv"] = ["node", "/usr/bin/claude"]
+            terms[1]["foreground"]["argv"] = ["node", "server.js"]
+            with mock.patch.dict(os.environ, {"HOME": home}), \
+                 mock.patch.object(ar, "gather", return_value=terms), \
+                 mock.patch.object(ar, "proc_env", return_value=None), \
+                 mock.patch.object(ar, "placement", return_value="direct"), \
+                 mock.patch.object(ar, "log"), \
+                 mock.patch.object(ar, "remember") as remember:
+                out = ar.adopt()
+        self.assertEqual([a["terminal"] for a in out["adopted"]], ["t1"])
+        self.assertEqual(out["skipped"], [])
+        self.assertEqual(remember.call_args.args[5], 41)
+
+    def test_launch_flags_skip_the_interpreters_own(self):
+        with mock.patch.object(ar, "hc") as hc, mock.patch.object(ar, "boot_id", return_value=BOOT), \
+             mock.patch.object(ar, "proc_argv", return_value=["node", "--max-old-space-size=4096", "/usr/bin/claude",
+                                                              "--model", "opus", "-p"]):
+            ar.remember("t7", "claude", SID, "/work", "/t/x.jsonl", 40, 30, watcher=False)
+        self.assertEqual(json.loads(hc.call_args.args[0][2].split("=", 1)[1])["args"], ["--model", "opus"])
+
+    def test_linux_proc_reads_the_script(self):
+        stat = b"40 (node) S 30 40 40 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 15332896 0 0"
+        files = {"/proc/40/stat": stat, "/proc/40/cmdline": b"node\0/usr/bin/claude\0--model\0opus\0"}
+        with mock.patch("builtins.open", side_effect=lambda path, mode="r": __import__("io").BytesIO(files[path])):
+            self.assertEqual(ar._proc_linux(40), {"ppid": 30, "names": {"node"}, "start": 15332896, "script": "claude"})
+
+
+class ShellFunctionTests(unittest.TestCase):
+    """An agent that is only a shell function or alias: `here` can't exec it, so it types
+    the command into its shell, once, like Ctrl+Shift+R."""
+
+    def here(self, lbl, which=None, got=True):
+        saved = ar.read_label({ar.LABEL: json.dumps(lbl)})
+        with mock.patch.object(ar, "hc_json", return_value=terminal(lbl=lbl)), \
+             mock.patch.object(ar, "decide_here", return_value=(saved, None)), \
+             mock.patch.object(ar.shutil, "which", return_value=which) as found, \
+             mock.patch.object(ar, "type_later", return_value=got) as later, \
+             mock.patch.object(ar, "claim", return_value=True) as claim, \
+             mock.patch.object(ar, "needs_own_job", return_value=False), \
+             mock.patch.object(ar, "_default_signals"), \
+             mock.patch.object(ar, "log"), \
+             mock.patch.object(ar.os, "chdir"), \
+             mock.patch.object(ar.os, "execvp") as execvp, \
+             mock.patch("sys.stderr", new_callable=StringIO):
+            outcome = ar.here(env={"HC_TERMINAL_ID": "t1"}, shell_pid=300)
+        return outcome, found, later, claim, execvp
+
+    def test_types_it_when_the_agent_is_not_on_path(self):
+        lbl = {**label(shell=100), "env": {"CLAUDE_CONFIG_DIR": "/h/.claude-hz"}}
+        outcome, found, later, claim, execvp = self.here(lbl)
+        self.assertEqual(outcome, "typing it into the shell")
+        found.assert_called_once_with("claude")            # the program after env's assignments
+        self.assertEqual(later.call_args.args, ("t1", ar.read_label({ar.LABEL: json.dumps(lbl)}), 300,
+                                                f"cd '/work' && env CLAUDE_CONFIG_DIR=/h/.claude-hz claude --resume {SID}"))
+        claim.assert_not_called()                          # the typing child claims it
+        execvp.assert_not_called()
+
+    def test_execs_a_program_on_path(self):
+        outcome, found, later, claim, execvp = self.here(label(shell=100), which="/usr/bin/claude")
+        later.assert_not_called()
+        claim.assert_called_once()
+        self.assertEqual(execvp.call_args.args[0], "claude")
+
+    def test_reports_what_it_cannot_do(self):
+        outcome, *_ = self.here(label(shell=100, cwd="/it's"))
+        self.assertEqual(outcome, "couldn't start claude: it isn't on PATH, and its folder can't be typed safely")
+        outcome, *_ = self.here(label(shell=100), got=False)
+        self.assertEqual(outcome, "resumed in another terminal")
+
+    def test_program_of(self):
+        self.assertEqual(ar.program_of(["claude", "--resume", SID]), "claude")
+        self.assertEqual(ar.program_of(["env", "A=1", "B=2", "codex", "resume"]), "codex")
+        self.assertEqual(ar.program_of(["env", "A=1"]), "")
+
+    def ready(self, gets, sends_ok=True):
+        lbl = label(shell=100)
+        saved = ar.read_label({ar.LABEL: json.dumps(lbl)})
+        with mock.patch.object(ar, "hc_json", side_effect=[g(lbl) for g in gets]) as get, \
+             mock.patch.object(ar, "claim_holder", return_value=os.getpid()), \
+             mock.patch.object(ar, "failed_start", return_value=None), \
+             mock.patch.object(ar.time, "sleep"), \
+             mock.patch.object(ar, "hc") as hc:
+            outcome = ar.type_when_ready("t1", saved, 300, "cd '/work' && claude --resume x", BOOT)
+        return outcome, get, hc
+
+    def test_types_once_the_prompt_is_back(self):
+        here_running = lambda lbl: {**terminal(lbl=lbl, fg_pid=301, fg_name="python3"),
+                                    "foreground": {"pid": 301, "name": "python3", "argv": ["python3", "/m/agent_resume.py", "here"]}}
+        idle = lambda lbl: terminal(lbl=lbl)
+        outcome, get, hc = self.ready([here_running, here_running, idle, idle])
+        self.assertEqual(outcome, "typed it into its shell")
+        hc.assert_called_once_with(["send", "t1", "cd '/work' && claude --resume x"], plain=True)
+        self.assertEqual(get.call_count, 4)
+
+    def test_does_not_type_when_things_changed(self):
+        idle = lambda lbl: terminal(lbl=lbl)
+        for second, why in ((lambda lbl: terminal(lbl=lbl, fg_pid=301, fg_name="vim"), "something else is running there"),
+                            (lambda lbl: terminal(lbl={**lbl, "shell": 300}), "its session changed"),
+                            (lambda lbl: terminal(pid=301, lbl=lbl), "its shell restarted")):
+            outcome, get, hc = self.ready([idle, second])
+            self.assertEqual(outcome, "not typed: " + why)
+            hc.assert_not_called()
+
+    def test_another_claim_holder_stops_it(self):
+        lbl = label(shell=100)
+        with mock.patch.object(ar, "hc_json", return_value=terminal(lbl=lbl)), \
+             mock.patch.object(ar, "claim_holder", return_value=4242), \
+             mock.patch.object(ar.time, "monotonic", side_effect=[0, 1, ar.START_WAIT + 1]), \
+             mock.patch.object(ar.time, "sleep"), mock.patch.object(ar, "hc") as hc:
+            self.assertEqual(ar.type_when_ready("t1", ar.read_label({ar.LABEL: json.dumps(lbl)}), 300, "x", BOOT),
+                             "not typed: " + ar.BY_SHELL)
+        hc.assert_not_called()
+
+    def test_the_typing_child_claims_the_session_once(self):
+        lbl = ar.read_label({ar.LABEL: json.dumps(label(shell=100))})
+        with tempfile.TemporaryDirectory() as run, mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": run}), \
+             mock.patch.object(ar, "type_when_ready", side_effect=lambda *a: time.sleep(2) or "typed"), \
+             mock.patch.object(ar, "log"):
+            self.assertTrue(ar.type_later("t1", lbl, 300, "x"))
+            holder = ar.claim_holder("claude", SID)
+            self.assertNotIn(holder, (None, os.getpid()))   # the child holds it while it types
+            self.assertFalse(ar.type_later("t1", lbl, 300, "x"))
+            self.assertFalse(ar.claim("claude", SID))
+            for _ in range(2):
+                os.waitpid(-1, 0)
+
+
+class HcPathTests(unittest.TestCase):
+    def tool(self, folder, name):
+        path = Path(folder, name)
+        path.write_text("#!/bin/sh\n")
+        path.chmod(0o755)
+        return str(path)
+
+    def test_lookup_order(self):
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            core = self.tool(b, "herdr-core")
+            with mock.patch.object(ar, "HC_PLACES", (b,)):
+                self.assertEqual(ar.hc_path({"PATH": a}), core)           # last resort: the same CLI
+                place = self.tool(b, "hc")
+                self.assertEqual(ar.hc_path({"PATH": a}), place)          # a well-known place
+                on_path = self.tool(a, "hc")
+                self.assertEqual(ar.hc_path({"PATH": a}), on_path)        # PATH first
+                self.assertEqual(ar.hc_path({"PATH": a, "AGENT_RESUME_HC": core}), core)
+                with self.assertRaisesRegex(ar.HcError, "AGENT_RESUME_HC=/nope is not an executable file"):
+                    ar.hc_path({"PATH": a, "AGENT_RESUME_HC": "/nope"})
+
+    def test_says_plainly_when_there_is_none(self):
+        with tempfile.TemporaryDirectory() as empty, mock.patch.object(ar, "HC_PLACES", (empty,)), \
+             mock.patch.dict(os.environ, {"PATH": empty}):
+            os.environ.pop("AGENT_RESUME_HC", None)
+            with self.assertRaisesRegex(ar.HcError, "can't find hc.*set AGENT_RESUME_HC"):
+                ar.hc(["ls"])
+            with mock.patch("sys.stdout", new_callable=StringIO) as out, mock.patch.object(ar, "runtime_lock", return_value=9):
+                self.assertEqual(ar.main(["agent_resume.py", "resume"]), 1)
+            self.assertIn("can't find hc", json.loads(out.getvalue())["error"])
+
+
+class ShutdownSignalTests(unittest.TestCase):
+    def run_states(self, system, user, user_seen):
+        def run(args, **kwargs):
+            state = user if "--user" in args else system
+            if isinstance(state, Exception):
+                raise state
+            return ar.subprocess.CompletedProcess(args, 1, stdout=state)
+        with mock.patch.object(ar.subprocess, "run", side_effect=run):
+            return ar.shutting_down(user_seen)
+
+    def test_a_user_manager_that_went_away_means_a_logout(self):
+        self.assertTrue(self.run_states("running\n", "", True))       # answered at the start, now unreachable
+        self.assertFalse(self.run_states("running\n", "", False))     # never had one (ssh, a container)
+        self.assertFalse(self.run_states("running\n", "running\n", True))
+        self.assertTrue(self.run_states("running\n", ar.subprocess.TimeoutExpired("systemctl", 3), True))
+        self.assertFalse(self.run_states(FileNotFoundError("systemctl"), FileNotFoundError("systemctl"), False))
+
+    def test_watch_notes_the_user_manager_before_the_agent_exits(self):
+        current = terminal(pid=100, lbl=label(shell=100, pid=200))
+        for state, seen in (("running", True), (None, False)):
+            with mock.patch.object(ar, "runtime_lock", return_value=99), \
+                 mock.patch.object(ar, "manager_state", return_value=state), \
+                 mock.patch.object(ar, "wait_exit"), mock.patch.object(ar.time, "sleep"), \
+                 mock.patch.object(ar, "alive", return_value=True), \
+                 mock.patch.object(ar, "shutting_down", return_value=True) as down, \
+                 mock.patch.object(ar, "hc_json", return_value=current), mock.patch.object(ar, "hc") as hc:
+                self.assertEqual(ar.watch("t1", 200, 100), "kept: the system is stopping")
+            down.assert_called_once_with(seen)
+            hc.assert_not_called()
+
+
+class MissingFacilityTests(unittest.TestCase):
+    def test_runtime_dir_without_xdg_uses_tmp(self):
+        env = {k: v for k, v in os.environ.items() if k != "XDG_RUNTIME_DIR"}
+        fake = os.stat_result((0o40700, 0, 0, 2, os.getuid(), 0, 0, 0, 0, 0))
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(ar.os, "makedirs") as makedirs, \
+             mock.patch.object(ar.os, "lstat", return_value=fake), \
+             mock.patch.object(ar.os.path, "islink", return_value=False):
+            self.assertEqual(ar.runtime_dir(), f"/tmp/herdr-agent-resume-{os.getuid()}")
+        makedirs.assert_called_once_with(f"/tmp/herdr-agent-resume-{os.getuid()}", mode=0o700, exist_ok=True)
+
+    def test_runtime_dir_under_a_symlinked_base(self):
+        # macOS: /tmp is a link to /private/tmp. Only the folder itself must not be a link.
+        with tempfile.TemporaryDirectory() as real, tempfile.TemporaryDirectory() as links:
+            base = Path(links, "tmp")
+            base.symlink_to(real)
+            with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(base)}):
+                folder = ar.runtime_dir()
+                self.assertTrue(Path(real, os.path.basename(folder)).is_dir())
+                self.assertIsNotNone(ar.runtime_lock("probe"))
+
+    def test_a_folder_made_by_upstream_is_accepted(self):
+        # v0.4.2 made it with os.makedirs(mode=0o700): the umask can only take bits away.
+        with tempfile.TemporaryDirectory() as base, mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": base}):
+            old = os.umask(0o022)
+            try:
+                os.makedirs(os.path.join(base, f"herdr-agent-resume-{os.getuid()}"), mode=0o700)
+            finally:
+                os.umask(old)
+            self.assertTrue(ar.runtime_dir().endswith(f"herdr-agent-resume-{os.getuid()}"))
+
+    def test_without_proc_or_sysctl(self):
+        with mock.patch("builtins.open", side_effect=FileNotFoundError("/proc")):
+            self.assertIsNone(ar.proc_argv(1))
+            self.assertIsNone(ar.proc_env(1, "CLAUDE_CONFIG_DIR"))
+            with mock.patch.object(ar.subprocess, "run", return_value=ar.subprocess.CompletedProcess(
+                    [], 0, stdout="{ sec = 1736755501, usec = 12 } Mon Jan 13 09:05:01 2025\n")):
+                self.assertEqual(ar.boot_id(), "boottime:1736755501")
+            with mock.patch.object(ar.subprocess, "run", side_effect=FileNotFoundError("sysctl")):
+                self.assertIsNone(ar.boot_id())
+        with mock.patch.object(ar.subprocess, "run", side_effect=FileNotFoundError("systemctl")):
+            self.assertIsNone(ar.manager_state(user=True))
+            self.assertFalse(ar.shutting_down(False))  # no systemd: the watcher never saw a user manager
 
 
 if __name__ == "__main__":

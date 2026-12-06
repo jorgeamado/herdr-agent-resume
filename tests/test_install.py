@@ -1,6 +1,9 @@
 import importlib.util
 import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -134,7 +137,7 @@ class OtherAgentHookTests(unittest.TestCase):
             (home / ".grok").mkdir()
             (home / ".gemini" / "config").mkdir(parents=True)
             (home / ".kiro").mkdir()
-            found = {name: kind for name, _, _, kind in installer.agent_configs(home)}
+            found = {name: kind for name, _, _, kind, _ in installer.agent_configs(home)}
             self.assertEqual(found, {"grok": "group", "agy": "agy", "kiro": "kiro"})
 
 
@@ -185,6 +188,308 @@ class ShellTests(unittest.TestCase):
             installer.apply_shell(installer.shell_changes(home, self.SCRIPT, "remove"))
             self.assertFalse((home / ".config/fish/conf.d/agent-resume.fish").exists())
             self.assertEqual((home / ".bashrc").read_text(), "export A=1\n")
+
+
+def run_installer(home, app, *flags):
+    """Run main() against a temp home; returns what it printed."""
+    out = StringIO()
+    argv = ["install.py", "--home", str(home), "--app-home", str(app), "--no-adopt", *flags]
+    with mock.patch.object(installer.subprocess, "run"), mock.patch("sys.argv", argv), redirect_stdout(out):
+        installer.main()
+    return out.getvalue()
+
+
+def make_home(directory):
+    home = Path(directory)
+    app = home / "app"
+    app.mkdir()
+    (app / "keys.json").write_text("{}")
+    return home, app
+
+
+def snapshot(root, skip=None):
+    """Every file, folder and link under `root` (but `skip`): what a refused install must leave alone."""
+    out = {}
+    for path in sorted(Path(root).rglob("*")):
+        if skip is not None and (path == skip or skip in path.parents):
+            continue
+        if path.is_symlink():
+            out[str(path)] = ("link", os.readlink(path))
+        elif path.is_file():
+            out[str(path)] = path.read_bytes()
+        else:
+            out[str(path)] = "dir"
+    return out
+
+
+class SymlinkTests(unittest.TestCase):
+    def test_writes_go_through_a_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "dotfiles").mkdir()
+            target = root / "dotfiles" / "zshrc"
+            target.write_text("old\n")
+            target.chmod(0o600)
+            link = root / ".zshrc"
+            link.symlink_to("dotfiles/zshrc")
+            installer.write_text(link, "new\n")
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(target.read_text(), "new\n")
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            settings = root / "settings.json"
+            settings.symlink_to(link)  # a chain of links
+            installer.atomic_json(settings, {"a": 1})
+            self.assertTrue(settings.is_symlink() and link.is_symlink())
+            self.assertEqual(json.loads(target.read_text()), {"a": 1})
+            self.assertEqual(sorted(p.name for p in (root / "dotfiles").iterdir()), ["zshrc"])
+            installer.write_text(root / "fresh", "x")
+            self.assertEqual((root / "fresh").stat().st_mode & 0o777, 0o644)
+
+    def test_a_dangling_symlink_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            link = Path(directory) / "settings.json"
+            link.symlink_to("missing/settings.json")
+            with self.assertRaisesRegex(ValueError, "doesn't exist"):
+                installer.write_text(link, "x")
+            self.assertFalse((Path(directory) / "missing").exists())
+
+    def test_install_refuses_a_dangling_settings_link_before_any_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home, app = make_home(directory)
+            (home / ".claude").mkdir()
+            (home / ".claude/settings.json").symlink_to(home / "dotfiles/settings.json")
+            before = snapshot(home)
+            with self.assertRaisesRegex(ValueError, "No files changed"):
+                run_installer(home, app)
+            self.assertEqual(snapshot(home), before)
+
+    def test_restore_puts_a_removed_link_back(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "real.fish"
+            target.write_text("mine\n")
+            saved = root / "saved"
+            saved.write_text("mine\n")
+            link = root / "agent-resume.fish"
+            link.symlink_to("real.fish")
+            installer.apply_shell([(link, None)])
+            self.assertFalse(link.exists() or link.is_symlink())
+            self.assertEqual(target.read_text(), "mine\n")
+            target.write_text("changed\n")
+            installer.restore(link, saved, "real.fish")
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(target.read_text(), "mine\n")
+
+    def test_install_keeps_symlinked_files_and_a_failed_install_restores_them(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home, app = make_home(directory)
+            dots = home / "dotfiles"
+            dots.mkdir()
+            (dots / "zshrc").write_text("export A=1\n")
+            (dots / "settings.json").write_text('{"model": "x"}')
+            (dots / "keys.json").write_text("{}")
+            (home / ".zshrc").symlink_to("dotfiles/zshrc")
+            (home / ".claude").mkdir()
+            (home / ".claude/settings.json").symlink_to(dots / "settings.json")
+            (app / "keys.json").unlink()
+            (app / "keys.json").symlink_to(dots / "keys.json")
+            (home / ".codex").mkdir()
+            real = installer.write_hook
+            calls = []
+
+            def fail_second(path, config):
+                calls.append(path)
+                if len(calls) == 2:
+                    raise OSError("disk full")
+                real(path, config)
+            before = snapshot(home, skip=app)
+            with mock.patch.object(installer, "write_hook", fail_second), mock.patch.dict(os.environ, {"ZDOTDIR": ""}):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    run_installer(home, app, "--auto")
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(snapshot(home, skip=app), before)
+            self.assertTrue((app / "keys.json").is_symlink())
+            self.assertEqual((dots / "keys.json").read_text(), "{}")
+
+            with mock.patch.dict(os.environ, {"ZDOTDIR": ""}):
+                run_installer(home, app, "--auto")
+            for link in (home / ".zshrc", home / ".claude/settings.json", app / "keys.json"):
+                self.assertTrue(link.is_symlink(), link)
+            self.assertIn(installer.BEGIN, (dots / "zshrc").read_text())
+            self.assertIn("hook claude", (dots / "settings.json").read_text())
+            self.assertIn("ctrl-shift-r", (dots / "keys.json").read_text())
+
+
+class ClaudeProfileTests(unittest.TestCase):
+    def test_finds_profiles_claude_has_run_in(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            (home / ".claude").mkdir()
+            (home / ".claude.json").write_text("{}")
+            (home / ".claude-hz").mkdir()
+            (home / ".claude-hz/history.jsonl").write_text("")
+            (home / ".claude-work/projects").mkdir(parents=True)
+            (home / ".claude-empty").mkdir()
+            (home / ".claude-alias").symlink_to(home / ".claude")
+            (home / ".claude/settings.json").write_text("{}")
+            other = home / "elsewhere"
+            other.mkdir()
+            names = [p.name for p in installer.claude_dirs(home, [str(other), str(home / ".claude-hz")])]
+            self.assertEqual(names, [".claude", ".claude-hz", ".claude-work", "elsewhere"])
+            with self.assertRaisesRegex(ValueError, "not a folder"):
+                installer.claude_dirs(home, [str(home / "nope")])
+
+    def test_backup_names_never_collide(self):
+        taken = {"keys.json"}
+        names = [installer.backup_name("claude", Path(p), taken) for p in (
+            "/h/.claude/settings.json", "/h/.claude-hz/settings.json", "/x/.claude-hz/settings.json", "/y/.claude/settings.json")]
+        self.assertEqual(names[:2], ["claude-settings.json", "claude-claude-hz-settings.json"])
+        self.assertEqual(len(set(names)), 4)
+
+    def test_every_profile_is_hooked_backed_up_and_cleaned(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home, app = make_home(directory)
+            (home / ".claude").mkdir()
+            (home / ".claude-hz").mkdir()
+            (home / ".claude-hz/settings.json").write_text('{"model": "hz"}')
+            other = home / "work-profile"
+            other.mkdir()
+            (other / "settings.json").write_text('{"model": "work"}')
+            printed = run_installer(home, app, "--claude-dir", str(other))
+            files = [home / ".claude/settings.json", home / ".claude-hz/settings.json", other / "settings.json"]
+            for path in files:
+                self.assertIn(f"Hook: {path}", printed)
+                self.assertIn("hook claude", path.read_text())
+            self.assertEqual(json.loads(files[1].read_text())["model"], "hz")
+            backup = next((app / "backups/agent-resume").iterdir())
+            self.assertEqual(sorted(p.name for p in backup.iterdir()),
+                             ["claude-claude-hz-settings.json", "claude-work-profile-settings.json", "keys.json"])
+            # --update and --uninstall remember the --claude-dir folder.
+            run_installer(home, app, "--update")
+            run_installer(home, app, "--uninstall")
+            for path in files:
+                self.assertNotIn("hook claude", path.read_text())
+            self.assertEqual(json.loads(files[2].read_text())["model"], "work")
+
+    def test_a_failed_install_restores_every_profile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home, app = make_home(directory)
+            (home / ".claude").mkdir()
+            (home / ".claude/settings.json").write_text('{"a": 1}')
+            (home / ".claude-hz/projects").mkdir(parents=True)
+            before = snapshot(home, skip=app)
+            with mock.patch.object(installer, "apply_shell", side_effect=OSError("boom")):
+                with self.assertRaises(OSError):
+                    run_installer(home, app)
+            self.assertEqual(snapshot(home, skip=app), before)
+            self.assertFalse((app / "mods/agent-resume").exists())
+
+
+class RefuseTests(unittest.TestCase):
+    def test_hook_command_refuses_a_quote(self):
+        with self.assertRaisesRegex(ValueError, "quote"):
+            installer.hook_command("/it's/agent_resume.py", "claude")
+
+    def test_a_quoted_app_home_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            app = home / "it's app"
+            app.mkdir()
+            (app / "keys.json").write_text("{}")
+            (home / ".claude").mkdir()
+            before = snapshot(home)
+            with self.assertRaisesRegex(ValueError, "No files changed"):
+                run_installer(home, app)
+            self.assertEqual(snapshot(home), before)
+
+    def test_someone_elses_pi_extension_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home, app = make_home(directory)
+            ext = home / ".pi/agent/extensions/herdr-agent-resume.js"
+            ext.parent.mkdir(parents=True)
+            ext.write_text("// mine\n")
+            before = snapshot(home)
+            with self.assertRaisesRegex(ValueError, "not this mod's Pi extension"):
+                run_installer(home, app)
+            self.assertEqual(snapshot(home), before)
+            ext.write_text("// herdr-agent-resume pi session hook\n// older\n")
+            run_installer(home, app)
+            self.assertEqual(ext.read_text(), installer.pi_extension(app.resolve() / "mods/agent-resume/agent_resume.py"))
+
+
+class HomeRelativeTests(unittest.TestCase):
+    HOME = Path("/home/you")
+    SCRIPT = HOME / ".config/herdr-app/mods/agent-resume/agent_resume.py"
+
+    def test_a_script_under_home_is_written_with_home(self):
+        for shell in ("fish", "bash", "zsh"):
+            text = installer.snippet(shell, self.SCRIPT, self.HOME)
+            self.assertIn('python3 "$HOME/.config/herdr-app/mods/agent-resume/agent_resume.py" here', text)
+            self.assertNotIn("/home/you", text)
+        self.assertIn("python3 '/opt/agent_resume.py' here", installer.snippet("bash", "/opt/agent_resume.py", self.HOME))
+
+    def test_refuses_what_double_quotes_would_change(self):
+        for bad in ("$x", "a`b", 'a"b', "a!b"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "No files changed"):
+                installer.snippet("zsh", self.HOME / bad / "agent_resume.py", self.HOME)
+        self.assertIn("'/opt/$x/agent_resume.py'", installer.snippet("zsh", "/opt/$x/agent_resume.py", self.HOME))
+        for bad in ("/a\\b/agent_resume.py", "/a\nb/agent_resume.py"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                installer.snippet("bash", bad, self.HOME)
+
+    def test_shells_expand_it_to_the_script(self):
+        word = installer.shell_word(Path("/h/my dir/agent_resume.py"), Path("/h"))
+        self.assertEqual(word, '"$HOME/my dir/agent_resume.py"')
+        for shell in ("bash", "zsh", "fish"):
+            if not shutil.which(shell):
+                continue
+            with self.subTest(shell=shell):
+                out = subprocess.run([shell, "-c", f"printf %s {word}"], capture_output=True, text=True,
+                                     env={"HOME": "/h", "PATH": os.environ["PATH"]})
+                self.assertEqual(out.stdout, "/h/my dir/agent_resume.py")
+
+    def test_blocks_parse_in_each_shell(self):
+        for shell in ("bash", "zsh", "fish"):
+            if not shutil.which(shell):
+                continue
+            with self.subTest(shell=shell):
+                out = subprocess.run([shell, "-n"], input=installer.snippet(shell, self.SCRIPT, self.HOME),
+                                     capture_output=True, text=True)
+                self.assertEqual(out.returncode, 0, out.stderr)
+
+    def test_an_older_absolute_block_is_refreshed_and_removed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            script = home / ".config/herdr-app/mods/agent-resume/agent_resume.py"
+            old_block = installer.snippet("bash", script)
+            self.assertIn(f"'{script}'", old_block)
+            (home / ".bashrc").write_text("export A=1\n\n" + old_block)
+            [(path, text)] = installer.shell_changes(home, script, "refresh")
+            self.assertIn('"$HOME/.config/', text)
+            self.assertNotIn(str(home), text)
+            self.assertEqual(text.count(installer.BEGIN), 1)
+            installer.apply_shell(installer.shell_changes(home, script, "remove"))
+            self.assertEqual((home / ".bashrc").read_text(), "export A=1\n")
+
+
+class ShortcutOwnershipTests(unittest.TestCase):
+    def test_uninstall_keeps_a_shortcut_that_was_there_before(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home, app = make_home(directory)
+            (app / "keys.json").write_text(json.dumps(KEY))
+            run_installer(home, app)
+            run_installer(home, app, "--update")
+            run_installer(home, app, "--uninstall")
+            self.assertEqual(json.loads((app / "keys.json").read_text()), KEY)
+
+    def test_uninstall_removes_the_shortcut_it_added(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home, app = make_home(directory)
+            run_installer(home, app)
+            self.assertEqual(json.loads((app / "keys.json").read_text()), KEY)
+            run_installer(home, app, "--update")
+            run_installer(home, app, "--uninstall")
+            self.assertEqual(json.loads((app / "keys.json").read_text()), {"global": {}})
 
 
 class UpdateTests(unittest.TestCase):

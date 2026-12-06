@@ -687,6 +687,75 @@ class KiroLifecycleTests(unittest.TestCase):
 
 
 class ClaudeRegistryTests(unittest.TestCase):
+    @staticmethod
+    def registry(config, pid, session, start=None):
+        os.makedirs(os.path.join(config, "sessions"), exist_ok=True)
+        os.makedirs(os.path.join(config, "projects", "-work"), exist_ok=True)
+        Path(config, "projects", "-work", f"{session}.jsonl").write_text("{}\n")
+        info = {"pid": pid, "sessionId": session, "cwd": "/work", "kind": "interactive"}
+        if start is not None:
+            info["procStart"] = str(start)
+        Path(config, "sessions", f"{pid}.json").write_text(json.dumps(info))
+        return os.path.join(config, "projects", "-work", f"{session}.jsonl")
+
+    def test_reads_a_session_of_another_config_folder(self):
+        with tempfile.TemporaryDirectory() as home:
+            other = os.path.join(home, ".claude-hz")
+            transcript = self.registry(other, 41, SID2)
+            self.assertIsNone(ar.claude_session_of(41, home))                     # not under ~/.claude
+            self.assertEqual(ar.claude_session_of(41, home, config=other), (SID2, "/work", transcript))
+
+    def test_a_registry_file_left_by_an_earlier_process_is_not_this_one(self):
+        with tempfile.TemporaryDirectory() as home:
+            config = os.path.join(home, ".claude")
+            self.registry(config, 40, SID, start=1234)
+            same = lambda pid: {"ppid": 1, "names": {"claude"}, "start": 1234}
+            other = lambda pid: {"ppid": 1, "names": {"claude"}, "start": 9999}
+            unknown = lambda pid: {"ppid": 1, "names": {"claude"}, "start": None}   # macOS: no start time
+            self.assertIsNotNone(ar.claude_session_of(40, home, lookup=same))
+            self.assertIsNone(ar.claude_session_of(40, home, lookup=other))
+            self.assertIsNotNone(ar.claude_session_of(40, home, lookup=unknown))
+            Path(config, "sessions", "40.json").write_text("[1]")
+            self.assertIsNone(ar.claude_session_of(40, home, lookup=same))
+
+    def test_proc_env(self):
+        self.assertIsNone(ar.proc_env(999999999, "CLAUDE_CONFIG_DIR"))
+        with mock.patch("builtins.open", side_effect=PermissionError("denied")):
+            self.assertIsNone(ar.proc_env(1, "CLAUDE_CONFIG_DIR"))
+        environ = b"PATH=/bin\0CLAUDE_CONFIG_DIR_X=/no\0CLAUDE_CONFIG_DIR=/h/.claude-hz\0"
+        with mock.patch("builtins.open", mock.mock_open(read_data=environ)):
+            self.assertEqual(ar.proc_env(5, "CLAUDE_CONFIG_DIR"), "/h/.claude-hz")
+            self.assertIsNone(ar.proc_env(5, "CODEX_HOME"))
+
+    def test_adopt_uses_each_sessions_own_config_folder(self):
+        with tempfile.TemporaryDirectory() as home:
+            default, other = os.path.join(home, ".claude"), os.path.join(home, ".claude-hz")
+            t_default = self.registry(default, 40, SID)
+            t_other = self.registry(other, 41, SID2)
+            terms = [terminal("t1", pid=30, fg_pid=40, fg_name="claude"),
+                     terminal("t2", pid=31, fg_pid=41, fg_name="claude"),
+                     terminal("t3", pid=32, fg_pid=42, fg_name="claude")]   # environ unreadable, not in ~/.claude
+            environ = {40: None, 41: other, 42: None}
+            with mock.patch.dict(os.environ, {"HOME": home}), \
+                 mock.patch.object(ar, "gather", return_value=terms), \
+                 mock.patch.object(ar, "proc_env", side_effect=lambda pid, name: environ[pid]), \
+                 mock.patch.object(ar, "placement", return_value="direct"), \
+                 mock.patch.object(ar, "log"), \
+                 mock.patch.object(ar, "remember") as remember:
+                out = ar.adopt()
+        self.assertEqual([a["terminal"] for a in out["adopted"]], ["t1", "t2"])
+        self.assertEqual([(s["terminal"], s["reason"]) for s in out["skipped"]], [("t3", "session not found")])
+        self.assertEqual(remember.call_args_list, [
+            mock.call("t1", "claude", SID, "/work", t_default, 40, 30, home=None),
+            mock.call("t2", "claude", SID2, "/work", t_other, 41, 31, home=other)])
+
+    def test_adopted_label_carries_the_config_folder(self):
+        with mock.patch.object(ar, "hc") as hc, mock.patch.object(ar, "proc_argv", return_value=None), \
+             mock.patch.object(ar, "boot_id", return_value=BOOT):
+            ar.remember("t2", "claude", SID2, "/work", "/t/y.jsonl", 41, 31, watcher=False, home="/h/.claude-hz")
+        saved = ar.read_label({ar.LABEL: hc.call_args.args[0][2].split("=", 1)[1]})
+        self.assertEqual(ar.resume_argv(saved)[:2], ["env", "CLAUDE_CONFIG_DIR=/h/.claude-hz"])
+
     def test_reads_a_running_session(self):
         with tempfile.TemporaryDirectory() as home:
             os.makedirs(os.path.join(home, ".claude", "sessions"))
@@ -699,6 +768,174 @@ class ClaudeRegistryTests(unittest.TestCase):
             Path(home, ".claude", "sessions", "40.json").write_text(json.dumps(
                 {"pid": 40, "sessionId": SID, "cwd": "/work", "kind": "background"}))
             self.assertIsNone(ar.claude_session_of(40, home))
+
+
+class ResumeRaceTests(unittest.TestCase):
+    """A restored shell younger than SHELL_SETTLE is waited for; what's in the terminal is
+    checked again after that wait, right before typing."""
+
+    def run_resume(self, after_wait, age=0.5, holders=(None, None)):
+        with tempfile.TemporaryDirectory() as run:
+            Path(run, "t.jsonl").write_text("{}\n")
+            lbl = {**label(shell=100, cwd=run), "transcript": str(Path(run, "t.jsonl"))}
+            planned = terminal(lbl=lbl)
+            gets = [planned, after_wait(lbl)] if after_wait else [planned]
+            with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": run}), \
+                 mock.patch.object(ar, "boot_id", return_value=BOOT), \
+                 mock.patch.object(ar, "gather", return_value=[planned]), \
+                 mock.patch.object(ar, "hc_json", side_effect=gets) as get, \
+                 mock.patch.object(ar, "shell_age", return_value=age), \
+                 mock.patch.object(ar, "claim_holder", side_effect=list(holders)), \
+                 mock.patch.object(ar.time, "sleep") as sleep, \
+                 mock.patch.object(ar, "failed_start", return_value=None), \
+                 mock.patch.object(ar, "log"), \
+                 mock.patch.object(ar, "hc") as hc:
+                out = ar.resume(wait=0)
+        return out, get, hc, sleep
+
+    def reasons(self, out):
+        return [s["reason"] for s in out["skipped"]]
+
+    def test_types_into_a_settled_shell_without_a_second_look(self):
+        out, get, hc, sleep = self.run_resume(None, age=30)
+        self.assertEqual(len(out["resumed"]), 1)
+        self.assertEqual(get.call_count, 1)
+        self.assertEqual(hc.call_args.args[0][:2], ["send", "t1"])
+
+    def test_types_when_the_shell_is_still_idle_after_the_wait(self):
+        out, get, hc, sleep = self.run_resume(lambda lbl: terminal(lbl=lbl))
+        self.assertEqual(len(out["resumed"]), 1)
+        self.assertEqual(get.call_count, 2)
+        sleep.assert_any_call(ar.SHELL_SETTLE - 0.5)
+        hc.assert_called_once()
+
+    def test_does_not_type_once_something_started_during_the_wait(self):
+        cases = [
+            # The shell's own `here` brought the agent back meanwhile.
+            (lambda lbl: terminal(lbl=lbl, fg_pid=301, fg_name="claude"), (None, None), ar.BY_SHELL),
+            (lambda lbl: {**terminal(lbl=lbl, fg_pid=301, fg_name="python3"),
+                          "foreground": {"pid": 301, "name": "python3", "argv": ["python3", "/m/agent_resume.py", "here"]}},
+             (None, None), ar.BY_SHELL),
+            (lambda lbl: terminal(lbl=lbl), (None, 4242), ar.BY_SHELL),          # claimed during the wait
+            (lambda lbl: terminal(lbl=lbl, fg_pid=301, fg_name="vim"), (None, None), "something else is running there"),
+            (lambda lbl: terminal(pid=301, lbl=lbl), (None, None), "its shell restarted"),
+            (lambda lbl: terminal(lbl=lbl, state="finished"), (None, None), "the terminal closed"),
+            (lambda lbl: terminal(lbl={**lbl, "shell": 300}), (None, None), "its session changed"),  # noted again
+            (lambda lbl: terminal(), (None, None), "its session changed"),                          # forgotten
+        ]
+        for after_wait, holders, reason in cases:
+            with self.subTest(reason=reason):
+                out, get, hc, sleep = self.run_resume(after_wait, holders=holders)
+                self.assertEqual(out["resumed"], [])
+                self.assertEqual(self.reasons(out), [reason])
+                hc.assert_not_called()
+
+    def test_first_look_reports_a_shell_bringing_the_agent_back(self):
+        out, get, hc, sleep = self.run_resume(None, holders=(4242,))
+        self.assertEqual(self.reasons(out), [ar.BY_SHELL])
+        hc.assert_not_called()
+
+
+class HereOutputTests(unittest.TestCase):
+    def test_status_line_cannot_carry_escape_sequences(self):
+        cwd = "/w\x1b]0;pwned\x07\x9b2J"
+        raw = {**label(shell=100, cwd=cwd), "args": ["--append-system-prompt", "a\x1b[2Jb"]}
+        saved = ar.read_label({ar.LABEL: json.dumps(raw)})
+        with mock.patch.object(ar, "hc_json", return_value=terminal(lbl=raw)), \
+             mock.patch.object(ar, "decide_here", return_value=(saved, None)), \
+             mock.patch.object(ar, "claim", return_value=True), \
+             mock.patch.object(ar, "needs_own_job", return_value=False), \
+             mock.patch.object(ar, "_default_signals"), \
+             mock.patch.object(ar, "log"), \
+             mock.patch.object(ar.os, "chdir") as chdir, \
+             mock.patch.object(ar.os, "execvp") as execvp, \
+             mock.patch("sys.stderr", new_callable=StringIO) as err:
+            ar.here(env={"HC_TERMINAL_ID": "t1"}, shell_pid=300)
+        line = err.getvalue()
+        self.assertTrue(line.startswith("\033[2magent-resume: ") and line.endswith("\033[0m\n"), repr(line))
+        inner = line[len("\033[2m"):-len("\033[0m\n")]
+        self.assertFalse([c for c in inner if ord(c) < 0x20 or 0x7f <= ord(c) <= 0x9f], repr(inner))
+        self.assertIn("/w?]0;pwned??2J", inner)
+        # What runs is unchanged.
+        chdir.assert_called_once_with(cwd)
+        self.assertEqual(execvp.call_args.args[1], ["claude", "--resume", SID, "--append-system-prompt", "a\x1b[2Jb"])
+
+    def test_printable(self):
+        self.assertEqual(ar.printable("plain /a b/ü"), "plain /a b/ü")
+        self.assertEqual(ar.printable("a\nb\rc\x00d\x7fe\x85f"), "a?b?c?d?e?f")
+
+
+class WatchTests(unittest.TestCase):
+    def watch(self, stopping, label_pid=200):
+        current = terminal(pid=100, lbl=label(shell=100, pid=label_pid))
+        with mock.patch.object(ar, "runtime_lock", return_value=99), \
+             mock.patch.object(ar, "wait_exit"), \
+             mock.patch.object(ar.time, "sleep"), \
+             mock.patch.object(ar, "alive", return_value=True), \
+             mock.patch.object(ar, "shutting_down", side_effect=list(stopping)), \
+             mock.patch.object(ar, "hc_json", return_value=current) as get, \
+             mock.patch.object(ar, "hc") as hc:
+            return ar.watch("t1", 200, 100), get, hc
+
+    def test_forgets_a_session_the_person_quit(self):
+        outcome, get, hc = self.watch([False, False])
+        self.assertEqual(outcome, "forgot " + SID)
+        hc.assert_called_once_with(["label", "t1", ar.LABEL + "="])
+
+    def test_keeps_the_session_while_the_system_is_stopping(self):
+        outcome, get, hc = self.watch([True])
+        self.assertEqual(outcome, "kept: the system is stopping")
+        get.assert_not_called()   # `hc get` could start the core the shutdown just stopped
+        hc.assert_not_called()
+        outcome, get, hc = self.watch([False, True])
+        self.assertEqual(outcome, "kept: the system is stopping")
+        hc.assert_not_called()
+
+    def test_a_newer_session_is_left_alone(self):
+        outcome, get, hc = self.watch([False, False], label_pid=201)
+        self.assertEqual(outcome, "a newer session took over")
+        hc.assert_not_called()
+
+    def test_shutting_down_reads_the_system_and_user_managers(self):
+        def states(system, user):
+            def run(args, **kwargs):
+                state = user if "--user" in args else system
+                if isinstance(state, Exception):
+                    raise state
+                return ar.subprocess.CompletedProcess(args, 0 if state == "running" else 1, stdout=state + "\n")
+            return run
+        for system, user, expected in (("running", "running", False), ("degraded", "running", False),
+                                       ("stopping", "running", True), ("running", "stopping", True),
+                                       ("offline", "offline", False),
+                                       (FileNotFoundError("systemctl"), FileNotFoundError("systemctl"), False),
+                                       (ar.subprocess.TimeoutExpired("systemctl", 3), "stopping", True)):
+            with self.subTest(system=system, user=user), \
+                 mock.patch.object(ar.subprocess, "run", side_effect=states(system, user)):
+                self.assertEqual(ar.shutting_down(), expected)
+
+
+class RuntimeDirTests(unittest.TestCase):
+    def test_refuses_a_folder_someone_else_could_have_made(self):
+        with tempfile.TemporaryDirectory() as base, mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": base}):
+            folder = Path(base, f"herdr-agent-resume-{os.getuid()}")
+            folder.mkdir(mode=0o700)
+            os.chmod(folder, 0o777)
+            with self.assertRaises(OSError):
+                ar.runtime_dir()
+            os.chmod(folder, 0o700)
+            self.assertEqual(ar.runtime_dir(), str(folder))
+            folder.rmdir()
+            elsewhere = Path(base, "elsewhere")
+            elsewhere.mkdir(mode=0o700)
+            folder.symlink_to(elsewhere)
+            with self.assertRaises(OSError):
+                ar.runtime_dir()
+
+    def test_a_pass_reports_it_as_an_error(self):
+        with mock.patch.object(ar, "resume", side_effect=OSError("not private")), \
+             mock.patch("sys.stdout", new_callable=StringIO) as out:
+            self.assertEqual(ar.main(["agent_resume.py", "resume"]), 1)
+        self.assertEqual(json.loads(out.getvalue()), {"error": "not private"})
 
 
 if __name__ == "__main__":

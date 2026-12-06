@@ -48,13 +48,15 @@ The installer:
 - copies `mods/agent-resume/` to `~/.config/herdr-app/mods/` (after `herdr-app check`);
 - binds Ctrl+Shift+R to `mod.open:agent-resume` in `keys.json`, refusing a key already in use;
 - appends one session hook after the hooks already there, backing each file up to `~/.config/herdr-app/backups/agent-resume/` first. It writes one only for an agent that is already set up on this machine:
-  - Claude Code: `SessionStart` in `~/.claude/settings.json`
+  - Claude Code: `SessionStart` in `~/.claude/settings.json`, and in the `settings.json` of every other profile: each `~/.claude*/` folder Claude Code has run in (one used with `CLAUDE_CONFIG_DIR`, say `~/.claude-work`), and each folder named with `--claude-dir PATH` (repeatable; `--update` and `--uninstall` remember it)
   - Codex: `SessionStart` in `~/.codex/hooks.json`
   - Grok: `SessionStart` in `~/.grok/hooks/agent-resume.json`
   - Antigravity CLI: `SessionStart` and `PreInvocation` under the name `agent-resume` in `~/.gemini/config/hooks.json`
   - Kiro CLI V3: global `SessionStart` and `UserPromptSubmit` hooks in `~/.kiro/hooks/agent-resume.json`. These work with the built-in agent and custom profiles. Install, update and uninstall leave agent profiles and `chat.defaultAgent` untouched.
   - Pi: `~/.pi/agent/extensions/herdr-agent-resume.js` (Pi has no shell hook; the extension reports the session)
-- notes the Claude Code sessions already running in Herdr, so they're covered right away.
+- notes the Claude Code sessions already running in Herdr, so they're covered right away (on Linux, also those running under their own `CLAUDE_CONFIG_DIR`, which then comes back with them).
+
+It refuses, before changing anything, a `~/.pi/agent/extensions/herdr-agent-resume.js` that isn't its own, an install path with a quote in it, and a symlink to a file that doesn't exist. A file that is a symlink (a `~/.zshrc` from a dotfiles repo, say) is written through the link, which stays; a file it deletes on `--uninstall` or `--no-auto` that is a symlink loses only the link. Uninstall leaves Ctrl+Shift+R bound if it was bound to the mod before the install.
 
 Then:
 - **Codex** asks you to review the new hook the next time it starts ("Hooks need review"): trust it, or Codex sessions won't be noted.
@@ -74,7 +76,7 @@ python3 herdr-agent-resume/scripts/install.py --auto      # or --update --auto
 - **bash:** a block at the end of `~/.bashrc`;
 - **zsh:** a block at the end of `~/.zshrc` (or `$ZDOTDIR/.zshrc`).
 
-Each file is backed up first. At its first prompt, an interactive shell in a Herdr terminal runs `agent_resume.py here`. When that terminal lost its agent, it starts the agent again, in the session's folder, with its flags (`claude --resume <id> ...`, `codex resume <id> ...`, `grok --resume <id> ...`, `agy --conversation <id> ...`, `pi --session <id> ...`, or `kiro-cli chat --v3 --resume-id <id> ...`), as the terminal's foreground job. It types nothing, so nothing lands in your shell history. If the agent exits right away with an error (say, the session is gone), a yellow line says so under the agent's message; Ctrl+Shift+R tries again. Every other shell (a new tab, a nested shell, a terminal that didn't lose anything) carries on as usual, after one quick `hc get`.
+Each file is backed up first. The script's path is written as `"$HOME/.config/herdr-app/..."` when it is under your home, so a startup file shared between machines works on each. At its first prompt, an interactive shell in a Herdr terminal runs `agent_resume.py here`. When that terminal lost its agent, it starts the agent again, in the session's folder, with its flags (`claude --resume <id> ...`, `codex resume <id> ...`, `grok --resume <id> ...`, `agy --conversation <id> ...`, `pi --session <id> ...`, or `kiro-cli chat --v3 --resume-id <id> ...`), as the terminal's foreground job. It types nothing, so nothing lands in your shell history. If the agent exits right away with an error (say, the session is gone), a yellow line says so under the agent's message; Ctrl+Shift+R tries again. Every other shell (a new tab, a nested shell, a terminal that didn't lose anything) carries on as usual, after one quick `hc get`.
 
 Set `AGENT_RESUME_AUTO=0` to pause it for a while. `--no-auto` (with `--update`) takes the lines out again; `--uninstall` does too. Ctrl+Shift+R keeps working for terminals that weren't at a shell, and stays quiet about the ones their shell already brought back.
 
@@ -85,8 +87,8 @@ No layout change is needed. Linux and macOS, Python 3.8+ (standard library only)
 Three small pieces, all in `mods/agent-resume/agent_resume.py`:
 
 1. **A session hook** (`hook claude|codex|grok|agy|pi|kiro`). Every time an agent starts a session in a Herdr terminal, it writes the session on that terminal as an `agent-resume` label in herdr-core: agent, session id, folder, transcript, launch flags, the agent's process and the terminal's shell process, and the boot. Labels live with the terminal and survive a reboot. Claude Code runs it on start, `/resume`, `/clear` and compact. The others run it on their own session-start event (see [Watch out](#watch-out)).
-2. **A watcher** (`watch`, started by the hook, one per agent process). It sleeps until the agent exits. If the terminal's shell is still the same process afterwards, you quit the agent yourself, so it removes the label: a session you quit stays quit. If the shell went with it (reboot, logout, core restart, pane closed), the label stays.
-3. **The resume pass** (`resume`, what Ctrl+Shift+R runs; with `--auto`, each restored shell runs `here` for itself instead). A terminal needs its agent back when its label is from another boot, or its shell is a different process than the one the agent ran under. Then, if it sits at an idle shell, the pass types the resume command into it (`hc send`), 150 ms apart. It waits up to 12 s for restored shells that haven't started yet, and 5 s after typing, it checks each agent is up: a terminal back at its shell with no session noted failed, and the toast quotes the last line the agent printed.
+2. **A watcher** (`watch`, started by the hook, one per agent process). It sleeps until the agent exits. If the terminal's shell is still the same process afterwards, you quit the agent yourself, so it removes the label: a session you quit stays quit. If the shell went with it (reboot, logout, core restart, pane closed), the label stays. It also stays while the machine or your systemd user manager is stopping (shutdown, reboot, logout), when an agent can die before its shell.
+3. **The resume pass** (`resume`, what Ctrl+Shift+R runs; with `--auto`, each restored shell runs `here` for itself instead). A terminal needs its agent back when its label is from another boot, or its shell is a different process than the one the agent ran under. Then, if it sits at an idle shell, the pass types the resume command into it (`hc send`), 150 ms apart. A shell that started less than 1.5 s ago is given that long first, then checked again, so the pass doesn't type over an agent its shell just started. It waits up to 12 s for restored shells that haven't started yet, and 5 s after typing, it checks each agent is up: a terminal back at its shell with no session noted failed, and the toast quotes the last line the agent printed.
 
 It skips, and says why:
 - a terminal running something else;

@@ -17,7 +17,8 @@ This brings agent sessions back, the way the Herdr TUI did:
                       says so when it didn't come back (exited right away)
   launch-kiro <id>    internal: supervise a resumed V3 job before its first hook
   adopt               note Claude Code sessions already running before the hook
-                      was installed (from ~/.claude/sessions/<pid>.json)
+                      was installed (from <config>/sessions/<pid>.json, <config> being
+                      the process's CLAUDE_CONFIG_DIR, else ~/.claude)
   watch ...           internal: forget a session once its agent exits while the
                       terminal lives on, so a session you quit stays quit
 
@@ -450,6 +451,11 @@ def runtime_dir():
     base = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
     folder = os.path.join(base, f"herdr-agent-resume-{os.getuid()}")
     os.makedirs(folder, mode=0o700, exist_ok=True)
+    # Under a shared /tmp another user could have made it first, to hold our locks or
+    # plant links where claims are written.
+    info = os.lstat(folder)
+    if os.path.islink(folder) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise OSError(f"{folder} is not a private folder of this user")
     return folder
 
 
@@ -612,19 +618,42 @@ def remember(term, agent, session, cwd, transcript, agent_pid, shell, watcher=Tr
                          close_fds=True, start_new_session=True)
 
 
-def claude_session_of(pid, home=None):
-    """(session, cwd, transcript) of a running interactive Claude Code process, from the
-    registry it keeps in ~/.claude/sessions/<pid>.json, or None."""
-    home = home or os.path.expanduser("~")
+def proc_env(pid, name):
+    """One variable from a running process's environment, or None where it can't be read
+    (only Linux has /proc/<pid>/environ, and only for this user's processes)."""
     try:
-        with open(os.path.join(home, ".claude", "sessions", f"{pid}.json"), encoding="utf-8") as f:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            raw = f.read()
+    except OSError:
+        return None
+    prefix = name.encode() + b"="
+    for item in raw.split(b"\0"):
+        if item.startswith(prefix):
+            return item[len(prefix):].decode("utf-8", "replace")
+    return None
+
+
+def claude_session_of(pid, home=None, config=None, lookup=proc):
+    """(session, cwd, transcript) of a running interactive Claude Code process, from the
+    registry it keeps in <config>/sessions/<pid>.json (config: its CLAUDE_CONFIG_DIR,
+    else ~/.claude), or None."""
+    config = config or os.path.join(home or os.path.expanduser("~"), ".claude")
+    try:
+        with open(os.path.join(config, "sessions", f"{pid}.json"), encoding="utf-8") as f:
             info = json.load(f)
     except (OSError, ValueError):
+        return None
+    if not isinstance(info, dict):
         return None
     session, cwd = info.get("sessionId"), info.get("cwd")
     if info.get("pid") != pid or info.get("kind") not in (None, "interactive") or not valid_session(session):
         return None
-    found = glob.glob(os.path.join(home, ".claude", "projects", "*", f"{session}.jsonl"))
+    # A file left by an earlier process that had the same pid names another session.
+    started = info.get("procStart")
+    live = lookup(pid) if started is not None else None
+    if live and live.get("start") is not None and str(live["start"]) != str(started):
+        return None
+    found = glob.glob(os.path.join(config, "projects", "*", f"{session}.jsonl"))
     if not found or not isinstance(cwd, str):
         return None
     return session, cwd, found[0]
@@ -644,7 +673,9 @@ def adopt():
         if label and label.get("pid") == agent_pid:
             skipped.append({**item, "reason": "already noted"})
             continue
-        found = claude_session_of(agent_pid)
+        # Its own config folder (a second account), as the hook would have noted it.
+        home = agent_home("claude", {"CLAUDE_CONFIG_DIR": proc_env(agent_pid, "CLAUDE_CONFIG_DIR")})
+        found = claude_session_of(agent_pid, config=home)
         if not found:
             skipped.append({**item, "reason": "session not found"})
             continue
@@ -652,10 +683,24 @@ def adopt():
             skipped.append({**item, "reason": "not run by the terminal's shell"})
             continue
         session, cwd, transcript = found
-        remember(terminal["address"], "claude", session, cwd, transcript, agent_pid, shell)
+        remember(terminal["address"], "claude", session, cwd, transcript, agent_pid, shell, home=home)
         adopted.append({**item, "session": session})
         log("adopt", terminal=terminal["address"], agent="claude", session=session)
     return {"adopted": adopted, "skipped": skipped}
+
+
+def shutting_down():
+    """True while the machine or this user's service manager is stopping (shutdown,
+    reboot, logout). Agents can die then before their shells. Without systemd: False."""
+    for args in (["systemctl", "is-system-running"], ["systemctl", "--user", "is-system-running"]):
+        try:
+            # Exits non-zero for anything but "running": only the printed state counts.
+            out = subprocess.run(args, capture_output=True, text=True, timeout=3).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if out.strip() == "stopping":
+            return True
+    return False
 
 
 def watch(term, agent_pid, shell):
@@ -669,12 +714,18 @@ def watch(term, agent_pid, shell):
     time.sleep(EXIT_GRACE)
     if not alive(shell):
         return "terminal went with it"
+    # Checked before `hc get`, which could start a core the shutdown just stopped,
+    # and again before forgetting, in case the shutdown began meanwhile.
+    if shutting_down():
+        return "kept: the system is stopping"
     terminal = hc_json(["get", term])
     if terminal.get("state") != "live" or terminal.get("pid") != shell:
         return "terminal was replaced"
     label = read_label(terminal.get("labels"))
     if not label or label.get("pid") != agent_pid:
         return "a newer session took over"
+    if shutting_down():
+        return "kept: the system is stopping"
     hc(["label", term, f"{LABEL}="])
     return "forgot " + label["session"]
 
@@ -825,6 +876,24 @@ def failed_start(address, boot):
     return f"{EXITED}: {said}" if said else EXITED
 
 
+def not_ready(terminal, item, boot, shell=None):
+    """Why the planned `item` can't be typed into `terminal` (a fresh `hc get`) right
+    now, or None. `shell`: the shell seen before, which must still be the one there."""
+    if claim_holder(item["agent"], item["session"]):
+        return BY_SHELL
+    if terminal.get("state") != "live":
+        return "the terminal closed"
+    if shell is not None and terminal.get("pid") != shell:
+        return "its shell restarted"
+    if not at_shell(terminal):
+        return BY_SHELL if starting_agent(terminal, item["agent"]) else "something else is running there"
+    label = read_label(terminal.get("labels"))
+    if (not label or (label["agent"], label["session"]) != (item["agent"], item["session"])
+            or not lost(terminal, label, boot)):
+        return "its session changed"
+    return None
+
+
 def resume(dry_run=False, wait=START_WAIT):
     lock = runtime_lock("resume")
     if lock is None:
@@ -845,15 +914,17 @@ def resume(dry_run=False, wait=START_WAIT):
             time.sleep(SEND_GAP)
         try:
             terminal = hc_json(["get", item["terminal"]])
-            if claim_holder(item["agent"], item["session"]):
-                skipped.append({**item, "reason": BY_SHELL})
+            reason = not_ready(terminal, item, boot)
+            if not reason:
+                age = shell_age(terminal["pid"])
+                if age is not None and age < SHELL_SETTLE:
+                    time.sleep(SHELL_SETTLE - age)
+                    # Its shell may have brought the agent back meanwhile (`here`), or the
+                    # person started something: look again right before typing.
+                    reason = not_ready(hc_json(["get", item["terminal"]]), item, boot, terminal["pid"])
+            if reason:
+                skipped.append({**item, "reason": reason})
                 continue
-            if not at_shell(terminal):
-                skipped.append({**item, "reason": "something else is running there"})
-                continue
-            age = shell_age(terminal["pid"])
-            if age is not None and age < SHELL_SETTLE:
-                time.sleep(SHELL_SETTLE - age)
             hc(["send", item["terminal"], item["command"]], plain=True)
         except HcError as error:
             skipped.append({**item, "reason": f"couldn't type into it: {error}"})
@@ -1064,6 +1135,12 @@ def launch_kiro(session, env=None):
     return run_kiro(term, label, shell)
 
 
+def printable(text):
+    """`text` safe to print to a terminal: control characters (C0, DEL, C1), which a
+    label could use to send escape sequences, become "?"."""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f]", "?", text)
+
+
 def here(env=None, shell_pid=None):
     """Called by a starting shell. Starts the agent when its terminal lost one and
     returns its exit code; returns why not otherwise."""
@@ -1082,7 +1159,8 @@ def here(env=None, shell_pid=None):
     argv = resume_argv(label)
     where = (terminal.get("labels") or {}).get("where")
     log("here", terminal=term, where=where, agent=label["agent"], session=label["session"])
-    sys.stderr.write(f"\033[2magent-resume: {' '.join(_quote(a) for a in argv)} in {label['cwd']}\033[0m\n")
+    shown = printable(f"{' '.join(_quote(a) for a in argv)} in {label['cwd']}")
+    sys.stderr.write(f"\033[2magent-resume: {shown}\033[0m\n")
     sys.stderr.flush()
     try:
         if label["agent"] == "kiro":
@@ -1164,7 +1242,7 @@ def main(argv):
             outcome = watch(term, agent_pid, shell)
         except Exception as error:
             outcome = f"error: {error}"
-        if outcome.startswith(("forgot", "error")):
+        if outcome.startswith(("forgot", "kept", "error")):
             log("watch", terminal=term, outcome=outcome)
         return 0
     if command_name == "here":
@@ -1176,7 +1254,7 @@ def main(argv):
             return outcome  # the agent ran as a job: its exit code, for `after`
         if outcome.startswith(("couldn't", "error", "invalid session label:")):
             log("here", terminal=os.environ.get("HC_TERMINAL_ID"), outcome=outcome)
-            sys.stderr.write(f"agent-resume: {outcome}\n")
+            sys.stderr.write(f"agent-resume: {printable(outcome)}\n")
         return 0
     if command_name == "after":
         try:
@@ -1193,7 +1271,7 @@ def main(argv):
                 out = adopt()
             else:
                 out = resume(dry_run=command_name == "status" or "--dry-run" in argv)
-        except HcError as error:
+        except (HcError, OSError) as error:
             print(json.dumps({"error": str(error)}))
             return 1
         print(json.dumps(out, indent=2 if sys.stdout.isatty() else None, ensure_ascii=False))

@@ -4,7 +4,8 @@
 - copies mods/agent-resume into the Herdr app's mods folder;
 - adds Ctrl+Shift+R (`mod.open:agent-resume`) to keys.json, refusing a key already in use;
 - appends a SessionStart hook next to the hooks already there, backing each file up first:
-  Claude Code (~/.claude/settings.json), Codex (~/.codex/hooks.json),
+  Claude Code (settings.json in ~/.claude, each ~/.claude*/ profile it has run in, and each
+  --claude-dir), Codex (~/.codex/hooks.json),
   Grok (~/.grok/hooks/agent-resume.json), Antigravity (~/.gemini/config/hooks.json),
   Kiro V3 (~/.kiro/hooks/agent-resume.json).
   Pi gets an extension in ~/.pi/agent/extensions/;
@@ -12,6 +13,7 @@
 - with `--auto`, adds a few lines to fish, bash and zsh's startup files so a restored
   terminal starts its agent again by itself (`--no-auto` takes them out).
 
+Files reached through a symlink (a dotfiles repo) are written through it; the link stays.
 No layout change is needed. `--uninstall` takes all of it out again.
 """
 import argparse
@@ -32,6 +34,9 @@ MARKER = ".agent-resume-install.json"
 FILES = ("main.js", "summary.js", "mod.json", "agent_resume.py")
 GENERATED = {"gpui-kit.d.ts", "jsconfig.json", "__pycache__"}
 HOOK_TAG = "agent_resume.py' hook "
+PI_TAG = "herdr-agent-resume pi session hook"
+# Any of these in a ~/.claude*/ folder: Claude Code has run there (CLAUDE_CONFIG_DIR).
+CLAUDE_SIGNS = ("settings.json", ".claude.json", "history.jsonl", "projects")
 BEGIN, END = "# >>> agent-resume >>>", "# <<< agent-resume <<<"
 ABOUT = ("# Agent resume (herdr-agent-resume): a restored Herdr terminal starts its agent again.\n"
          "# Set AGENT_RESUME_AUTO=0 to pause it; `install.py --no-auto` removes these lines.\n")
@@ -40,8 +45,8 @@ SNIPPETS = {
     "fish": """if status is-interactive; and set -q HC_TERMINAL_ID
     function __agent_resume --on-event fish_prompt
         functions -e __agent_resume
-        if test "$AGENT_RESUME_AUTO" != 0; and test -f '{script}'
-            command python3 '{script}' here; or command python3 '{script}' after $status
+        if test "$AGENT_RESUME_AUTO" != 0; and test -f {script}
+            command python3 {script} here; or command python3 {script} after $status
         end
     end
 end
@@ -50,8 +55,8 @@ end
     __agent_resume() {
         PROMPT_COMMAND="${PROMPT_COMMAND/__agent_resume;/}"
         unset -f __agent_resume
-        if [[ "$AGENT_RESUME_AUTO" != 0 && -f '{script}' ]]; then
-            command python3 '{script}' here || command python3 '{script}' after $?
+        if [[ "$AGENT_RESUME_AUTO" != 0 && -f {script} ]]; then
+            command python3 {script} here || command python3 {script} after $?
         fi
     }
     PROMPT_COMMAND="__agent_resume;${PROMPT_COMMAND}"
@@ -61,8 +66,8 @@ fi
     __agent_resume() {
         add-zsh-hook -d precmd __agent_resume
         unfunction __agent_resume
-        if [[ "$AGENT_RESUME_AUTO" != 0 && -f '{script}' ]]; then
-            command python3 '{script}' here || command python3 '{script}' after $?
+        if [[ "$AGENT_RESUME_AUTO" != 0 && -f {script} ]]; then
+            command python3 {script} here || command python3 {script} after $?
         fi
     }
     autoload -Uz add-zsh-hook && add-zsh-hook precmd __agent_resume
@@ -75,15 +80,45 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def atomic_json(path, value):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=".agent-resume-", delete=False) as stream:
-        json.dump(value, stream, indent=2, ensure_ascii=False)
-        stream.write("\n")
+def check_link(path):
+    """Refuse a symlink to a file that isn't there (a dotfiles repo not checked out, say):
+    writing through it would create a file somewhere unexpected."""
+    if path.is_symlink() and not path.exists():
+        raise ValueError(f"{path} is a symlink to {os.readlink(path)}, which doesn't exist. "
+                         "Fix or remove the link. No files changed.")
+    return path
+
+
+def atomic_write(path, text, new_mode=None):
+    """Replace the file at `path` with `text` in one step. A symlink is written through: the
+    file it points to gets the text and the link stays. A new file gets `new_mode`."""
+    target = Path(os.path.realpath(check_link(path)))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=target.parent, prefix=".agent-resume-", delete=False) as stream:
+        stream.write(text)
         temp = Path(stream.name)
-    if path.exists():
-        os.chmod(temp, path.stat().st_mode & 0o777)
-    temp.replace(path)
+    if target.exists():
+        os.chmod(temp, target.stat().st_mode & 0o777)
+    elif new_mode is not None:
+        os.chmod(temp, new_mode)
+    temp.replace(target)
+
+
+def atomic_json(path, value):
+    atomic_write(path, json.dumps(value, indent=2, ensure_ascii=False) + "\n")
+
+
+def restore(path, saved, link):
+    """Put `path` back from its backup `saved` (None: it didn't exist), as the symlink to
+    `link` it was (None: it wasn't one), writing the content through the link."""
+    if link is not None and not path.is_symlink():
+        path.unlink(missing_ok=True)
+        os.symlink(link, path)
+    if saved is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(saved, path)
+    elif link is None:
+        path.unlink(missing_ok=True)
 
 
 def merge_keys(existing, snippet):
@@ -108,6 +143,8 @@ def remove_keys(existing, snippet):
 
 
 def hook_command(script, agent):
+    if "'" in str(script):
+        raise ValueError(f"Can't write a hook command for a path with a quote: {script}. No files changed.")
     return f"python3 '{script}' hook {agent}"
 
 
@@ -144,10 +181,29 @@ def remove_hook(config):
     return merged
 
 
-def snippet(shell, script):
-    if "'" in str(script):
-        raise ValueError(f"Can't write a startup line for a path with a quote: {script}")
-    body = SNIPPETS[shell].replace("{script}", str(script))
+def shell_word(script, home=None):
+    """`script` as one shell word that fish, bash and zsh read alike. Under `home` it is
+    "$HOME/...", so a startup file shared between machines (a dotfiles repo) works on each."""
+    script = str(script)
+    if "'" in script or any(c == "\\" or ord(c) < 32 or ord(c) == 127 for c in script):
+        raise ValueError(f"Can't write a startup line for a path with a quote, a backslash "
+                         f"or a control character: {script}. No files changed.")
+    if home is not None:
+        try:
+            rest = Path(script).relative_to(home)
+        except ValueError:
+            rest = None
+        if rest is not None and str(rest) != ".":
+            # Between double quotes, so none of the characters special there.
+            if any(c in str(rest) for c in '"$`!'):
+                raise ValueError(f'Can\'t write a startup line for a path with ", $, ` or !: {script}. '
+                                 "No files changed.")
+            return f'"$HOME/{rest.as_posix()}"'
+    return f"'{script}'"
+
+
+def snippet(shell, script, home=None):
+    body = SNIPPETS[shell].replace("{script}", shell_word(script, home))
     return f"{BEGIN}\n{ABOUT}{body}{END}\n"
 
 
@@ -202,12 +258,12 @@ def shell_changes(home, script, mode):
         if mode == "remove" or (mode == "refresh" and BEGIN not in old):
             new = without_block(old)
         else:
-            new = with_block(old, snippet(shell, script))
+            new = with_block(old, snippet(shell, script, home))
         if new == old:
             continue
         if shell == "fish" and not new.strip():
             new = None
-        changes.append((path, new))
+        changes.append((path if new is None else check_link(path), new))
     return changes
 
 
@@ -220,18 +276,12 @@ def write_hook(path, config):
 
 
 def write_text(path, text):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=".agent-resume-", delete=False) as stream:
-        stream.write(text)
-        temp = Path(stream.name)
-    if path.exists():
-        os.chmod(temp, path.stat().st_mode & 0o777)
-    else:
-        os.chmod(temp, 0o644)
-    temp.replace(path)
+    atomic_write(path, text, 0o644)
 
 
 def apply_shell(changes):
+    """Write each (path, text); None deletes the file. Deleting a symlink removes only the
+    link, never the file it points to."""
     for path, text in changes:
         if text is None:
             path.unlink(missing_ok=True)
@@ -350,36 +400,70 @@ def pi_changes(home, script, remove):
         return []
     path = agent / "extensions" / "herdr-agent-resume.js"
     if remove:
-        if path.is_file() and "herdr-agent-resume pi session hook" in path.read_text():
+        if path.is_file() and PI_TAG in path.read_text():
             return [(path, None)]
         return []
     text = pi_extension(script)
-    if path.is_file() and path.read_text() == text:
-        return []
+    if check_link(path).exists():
+        old = path.read_text()
+        if old == text:
+            return []
+        if PI_TAG not in old:
+            raise ValueError(f"{path} is not this mod's Pi extension. Move it away to install. No files changed.")
     return [(path, text)]
 
 
-def agent_configs(home):
-    """(name, path, existing config, kind) for each agent that is set up on this machine.
+def claude_dirs(home, extra=()):
+    """Claude Code's config folders: ~/.claude, every ~/.claude*/ Claude Code has run in
+    (a second profile used with CLAUDE_CONFIG_DIR), and `extra`, each folder once."""
+    found = [home / ".claude"] if (home / ".claude").is_dir() else []
+    for path in sorted(home.glob(".claude?*")):
+        if path.is_dir() and any((path / name).exists() for name in CLAUDE_SIGNS):
+            found.append(path)
+    out, seen = [], set()
+    for path in found + [Path(p) for p in extra]:
+        if not path.is_dir():
+            raise ValueError(f"{path} is not a folder. No files changed.")
+        if path.resolve() not in seen:
+            seen.add(path.resolve())
+            out.append(path)
+    return out
+
+
+def backup_name(name, path, taken):
+    """A backup filename for `path` that no other file in this backup uses."""
+    base = f"{name}-{path.name}"
+    if name == "claude" and path.parent.name != ".claude":
+        base = f"claude-{path.parent.name.lstrip('.') or 'profile'}-{path.name}"
+    candidate, n = base, 2
+    while candidate in taken:
+        candidate, n = f"{n}-{base}", n + 1
+    taken.add(candidate)
+    return candidate
+
+
+def agent_configs(home, extra_claude=()):
+    """(name, path, existing config, kind, backup filename) for each agent that is set up on
+    this machine. Each Claude Code profile is one entry.
 
     `kind` is how that file lists hooks: "group" (Claude's SessionStart groups),
     "agy" (a named block) or "kiro" (a list of trigger entries)."""
-    specs = (
-        ("claude", ".claude", "settings.json", "group"),
+    specs = [("claude", folder, "settings.json", "group") for folder in claude_dirs(home, extra_claude)]
+    specs += [(name, home / folder, file, kind) for name, folder, file, kind in (
         ("codex", ".codex", "hooks.json", "group"),
         ("grok", ".grok", "hooks/agent-resume.json", "group"),
         ("agy", ".gemini", "config/hooks.json", "agy"),
         ("kiro", ".kiro", "hooks/agent-resume.json", "kiro"),
-    )
-    out = []
+    )]
+    out, taken = [], {"keys.json"}
     for name, folder, file, kind in specs:
-        if not (home / folder).is_dir():
+        if not folder.is_dir():
             continue
-        path = home / folder / file
+        path = check_link(folder / file)
         config = json.loads(path.read_text()) if path.exists() else {}
         if not isinstance(config, dict):
             raise ValueError(f"{path} is not a JSON object")
-        out.append((name, path, config, kind))
+        out.append((name, path, config, kind, backup_name(name, path, taken)))
     return out
 
 
@@ -392,6 +476,9 @@ def main():
     parser.add_argument("--no-adopt", action="store_true", help="don't note Claude Code sessions already running")
     parser.add_argument("--auto", action="store_true", help="restored terminals start their agent again by themselves (fish, bash, zsh)")
     parser.add_argument("--no-auto", action="store_true", help="take the startup lines --auto added out again")
+    parser.add_argument("--claude-dir", action="append", default=[], metavar="PATH",
+                        help="another Claude Code config folder (CLAUDE_CONFIG_DIR) to hook; repeatable. "
+                             "~/.claude and the ~/.claude*/ folders Claude Code has run in are found by themselves")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     app = args.app_home.expanduser().resolve()
@@ -402,26 +489,36 @@ def main():
     source = ROOT / "mods" / MOD_NAME
     destination = app / "mods" / MOD_NAME
     script = destination / "agent_resume.py"
-    configs = agent_configs(home)
+    marker_path = destination / MARKER
+    marker = json.loads(marker_path.read_text()) if marker_path.is_file() else {}
+    # Claude folders named with --claude-dir, now or by an earlier install (so --update and
+    # --uninstall still find them).
+    extra = [os.path.abspath(os.path.expanduser(d)) for d in args.claude_dir]
+    extra += [d for d in marker.get("claude_dirs", []) if d not in extra and Path(d).is_dir()]
+    configs = agent_configs(home, extra)
     if args.auto and args.no_auto:
         raise ValueError("--auto and --no-auto can't go together")
     mode = "remove" if args.uninstall or args.no_auto else "add" if args.auto else "refresh"
     shells = shell_changes(home, script, mode)
     pi = pi_changes(home, script, args.uninstall)
 
+    old_keys = json.loads(check_link(keys_path).read_text())
     if args.uninstall:
-        keys = remove_keys(json.loads(keys_path.read_text()), snippet)
-        edited = [(path, hook_edit(kind, config, None, True)) for _, path, config, kind in configs]
+        # Leave the shortcut alone when it was there before this mod (older installs didn't say).
+        keys = remove_keys(old_keys, snippet) if marker.get("keys_added", True) else old_keys
+        edited = [(path, hook_edit(kind, config, None, True)) for _, path, config, kind, _ in configs]
     else:
-        keys = merge_keys(json.loads(keys_path.read_text()), snippet)
-        edited = [(path, hook_edit(kind, config, hook_command(script, name), False)) for name, path, config, kind in configs]
+        keys = merge_keys(old_keys, snippet)
+        keys_added = keys != old_keys or (marker.get("keys_added", True) if marker else False)
+        edited = [(path, hook_edit(kind, config, hook_command(script, name), False)) for name, path, config, kind, _ in configs]
         if destination.exists():
-            marker_path = destination / MARKER
             if not args.update or not marker_path.exists():
                 raise ValueError(f"{destination} already exists. Use --update only for this installer's own files.")
-            verify_installed(destination, json.loads(marker_path.read_text()))
+            verify_installed(destination, marker)
         subprocess.run(["herdr-app", "check", str(source)], env=env, check=True)
-    changes = [(path, new) for (path, new), (_, _, old, _) in zip(edited, configs) if new != old]
+    changes = [(path, new) for (path, new), (_, _, old, _, _) in zip(edited, configs) if new != old]
+    touched = [keys_path] + [path for _, path, _, _, _ in configs] + [path for path, _ in pi + shells]
+    links = {path: os.readlink(path) for path in touched if path.is_symlink()}
 
     print(f"Mod: {destination}\nShortcut: Ctrl+Shift+R")
     for path, _ in changes:
@@ -430,7 +527,7 @@ def main():
         print(f"{'Pi extension removed' if text is None else 'Pi extension'}: {path}")
     for path, text in shells:
         print(f"{'Startup lines removed' if text is None or BEGIN not in text else 'Startup lines'}: {path}")
-    hooked = {name for name, _, _, _ in configs}
+    hooked = {name for name, _, _, _, _ in configs}
     if args.dry_run:
         print("Dry run: no files changed.")
         return
@@ -439,9 +536,9 @@ def main():
     backup = app / "backups" / MOD_NAME / stamp
     backup.mkdir(parents=True)
     shutil.copy2(keys_path, backup / "keys.json")
-    for name, path, _, _ in configs:
+    for _, path, _, _, saved in configs:
         if path.exists():
-            shutil.copy2(path, backup / f"{name}-{path.name}")
+            shutil.copy2(path, backup / saved)
     for path, _ in pi:
         if path.exists():
             shutil.copy2(path, backup / f"pi-{path.name}")
@@ -471,6 +568,7 @@ def main():
         atomic_json(stage / MARKER, {
             "package": PACKAGE, "version": VERSION,
             "files": {filename: digest(source / filename) for filename in FILES},
+            "keys_added": keys_added, "claude_dirs": extra,
         })
         if destination.exists():
             destination.replace(previous)
@@ -487,26 +585,11 @@ def main():
             shutil.rmtree(destination)
         if previous.exists():
             previous.replace(destination)
-        shutil.copy2(backup / "keys.json", keys_path)
-        for name, path, _, _ in configs:
-            saved = backup / f"{name}-{path.name}"
-            if saved.exists():
-                shutil.copy2(saved, path)
-            elif path.name == "agent-resume.json":
-                path.unlink(missing_ok=True)
-        for path, _ in pi:
-            saved = backup / f"pi-{path.name}"
-            if saved.exists():
-                path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(saved, path)
-            else:
-                path.unlink(missing_ok=True)
-        for path, _ in shells:
-            saved = backup / f"shell-{path.name.lstrip('.')}"
-            if saved.exists():
-                shutil.copy2(saved, path)
-            else:
-                path.unlink(missing_ok=True)
+        saved = [(keys_path, "keys.json")] + [(path, name) for _, path, _, _, name in configs]
+        saved += [(path, f"pi-{path.name}") for path, _ in pi]
+        saved += [(path, f"shell-{path.name.lstrip('.')}") for path, _ in shells]
+        for path, name in saved:
+            restore(path, backup / name if (backup / name).exists() else None, links.get(path))
         raise
     finally:
         if stage.exists():

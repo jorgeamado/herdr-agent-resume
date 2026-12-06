@@ -1,6 +1,6 @@
 {
   "name": "herdr-agent-resume",
-  "version": "0.4.2+gl.1",
+  "version": "0.4.2+gl.2",
   "description": "Bring coding-agent sessions back after a reboot, in the Herdr desktop app",
   "license": "MIT",
   "repository": {

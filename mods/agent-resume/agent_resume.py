@@ -292,17 +292,20 @@ def placement(agent_pid, shell_pid, lookup=proc):
     own = agent_names(info) & AGENT_NAMES if info else set()
     pid = info["ppid"] if info else None
     for step in range(64):
-        if pid == shell_pid:
-            return "direct"
         info = lookup(pid) if pid and pid > 1 else None
         if not info:
-            return "outside"
+            # The terminal's program is always above us even when it can't be inspected.
+            return "direct" if pid == shell_pid else "outside"
+        # The terminal's own program can be an agent too (`hc run claude ...`, no shell):
+        # what it starts from a tool is nested in it, exactly as under a shell.
         if info["names"] & AGENT_NAMES:
             return "nested"
         # An interpreter running an agent's script is that agent too, except right above
         # the same agent: there it is its launcher (npm's codex runs the native binary).
         if info.get("script") in AGENT_NAMES and not (step == 0 and info["script"] in own):
             return "nested"
+        if pid == shell_pid:
+            return "direct"
         pid = info["ppid"]
     return "outside"
 

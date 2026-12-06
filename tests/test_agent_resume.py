@@ -13,6 +13,10 @@ spec = importlib.util.spec_from_file_location("agent_resume", Path(__file__).par
 ar = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ar)
 
+# Never write to the real log: a test that reaches log() unmocked lands here instead.
+_APP = tempfile.TemporaryDirectory()
+os.environ["HERDR_APP_HOME"] = _APP.name
+
 BOOT = "boot-now"
 SID = "4f1c2a9e-7b3d-4e8a-9c51-2d6f0a8b3e17"
 SID2 = "019a2b7c-3d4e-7f10-8a2b-c3d4e5f60718"
@@ -488,6 +492,20 @@ class ProcessTreeTests(unittest.TestCase):
         self.assertEqual(ar.placement(110, 30, self.lookup), "nested")  # parent kiro-cli counts as another agent
         self.assertEqual(ar.placement(ar.kiro_launcher(110, self.lookup), 30, self.lookup), "direct")
         self.assertEqual(ar.placement(ar.kiro_launcher(111, self.lookup), 30, self.lookup), "nested")  # grok is in between
+
+    def test_placement_under_an_agent_that_is_the_terminals_program(self):
+        # `hc run claude ...`: no shell, the terminal's program is Claude itself.
+        tree = {30: {"ppid": 1, "names": {"claude"}},
+                40: {"ppid": 30, "names": {"agy"}},          # started from a Claude tool
+                50: {"ppid": 30, "names": {"zsh"}},
+                60: {"ppid": 50, "names": {"claude"}},       # `claude -p` from a tool's shell
+                130: {"ppid": 1, "names": {"node"}, "script": "codex"},
+                140: {"ppid": 130, "names": {"codex"}}}      # npm launcher is the terminal's program
+        self.assertEqual(ar.placement(30, 30, tree.get), "direct")
+        self.assertEqual(ar.placement(40, 30, tree.get), "nested")
+        self.assertEqual(ar.placement(60, 30, tree.get), "nested")
+        self.assertEqual(ar.placement(140, 130, tree.get), "direct")
+        self.assertEqual(ar.placement(40, 30, {40: tree[40]}.get), "direct")  # program can't be inspected
 
 
 class HookTests(unittest.TestCase):
